@@ -1,0 +1,19 @@
+# Python & uv virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & macOS metadata
+.env
+.env.*
+.DS_Store
