@@ -9,6 +9,7 @@ from yaris_obd_mcp.models import (
     DiagnosticTroubleCode,
     ECUInfo,
     ECUScanResult,
+    FreezeFrameReport,
     HVACDiagnosticsReport,
     Mode21ProbeItem,
     MultiECUDiagnosticReport,
@@ -19,6 +20,8 @@ from yaris_obd_mcp.models import (
 )
 from yaris_obd_mcp.obd_decoder import (
     VERIFIED_1KRFE_PIDS,
+    decode_mode02_dtc,
+    decode_mode02_pid_response,
     decode_mode09_ascii,
     decode_mode09_cvn,
     decode_mode21_response,
@@ -288,4 +291,45 @@ async def collect_hvac_diagnostics(
         dtcs=dtcs,
         mode21_probes=probes,
         troubleshooting_notes=notes,
+    )
+
+
+DEFAULT_FREEZE_FRAME_PIDS: tuple[str, ...] = (
+    "020400",
+    "020500",
+    "020600",
+    "020700",
+    "020B00",
+    "020C00",
+    "020D00",
+    "021100",
+)
+
+
+async def collect_freeze_frame(transport: ELM327Transport) -> FreezeFrameReport:
+    """Read OBD-II Mode 02 Freeze Frame DTC and snapshot PIDs from ECM (7E0->7E8)."""
+    raw_responses: dict[str, str] = {}
+    readings: list[TelemetryReading] = []
+    notes: list[str] = []
+
+    async with transport.ecu_session("7E0", "7E8"):
+        raw_0202 = await transport.send_command("020200", timeout=3.0)
+        raw_responses["020200"] = raw_0202
+        dtc_code = decode_mode02_dtc(raw_0202)
+        if dtc_code is not None:
+            for cmd in DEFAULT_FREEZE_FRAME_PIDS:
+                raw_pid = await transport.send_command(cmd, timeout=3.0)
+                raw_responses[cmd] = raw_pid
+                readings.append(decode_mode02_pid_response(cmd, raw_pid))
+
+    if dtc_code is None:
+        notes.append("Nessun Freeze Frame attivo nell'ECM (nessun DTC motore memorizzato).")
+    else:
+        notes.append(f"Freeze Frame registrato per DTC {dtc_code}.")
+
+    return FreezeFrameReport(
+        dtc_code=dtc_code,
+        readings=readings,
+        raw_responses=raw_responses,
+        notes=notes,
     )

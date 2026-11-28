@@ -1,0 +1,517 @@
+"""FastAPI HTTP bridge exposing Yaris XP130 OBD diagnostics, SQLite sync, and OpenRouter AI."""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, TypeVar
+
+import httpx
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+
+from yaris_obd_mcp import __version__
+from yaris_obd_mcp.ai_analyst import AIConfigurationError, AIUpstreamError, OpenRouterAnalyst
+from yaris_obd_mcp.diagnostics import (
+    collect_ecu_info,
+    collect_freeze_frame,
+    collect_hvac_diagnostics,
+    collect_live_telemetry,
+    collect_multi_ecu_dtcs,
+    collect_readiness,
+)
+from yaris_obd_mcp.models import (
+    AIAnalyzeRequest,
+    AIAnalyzeResponse,
+    ECUInfo,
+    FreezeFrameReport,
+    HealthResponse,
+    HVACDiagnosticsReport,
+    MaintenanceLogRequest,
+    MaintenanceLogResponse,
+    MultiECUDiagnosticReport,
+    OBDStatusResponse,
+    ReadinessReport,
+    SessionDetailRecord,
+    SessionSummaryRecord,
+    SessionSyncPayload,
+    TelemetrySnapshot,
+)
+from yaris_obd_mcp.storage import YarisStorage, utc_now_iso
+from yaris_obd_mcp.transport import ELM327Transport, TransportError, create_transport
+
+load_dotenv()
+logger = logging.getLogger("yaris_obd_mcp.api")
+
+_T = TypeVar("_T")
+
+
+@dataclass
+class APIState:
+    storage: YarisStorage
+    transport: ELM327Transport
+    analyst: OpenRouterAnalyst
+    transport_mode: Literal["ble", "mock"]
+    api_key: str
+
+
+def _resolve_api_key(explicit_key: str | None) -> str:
+    raw = explicit_key if explicit_key is not None else os.getenv("YARIS_API_KEY", "")
+    key = raw.strip()
+    if not key or key.startswith("REPLACE_WITH"):
+        return ""
+    return key
+
+
+def _sanitize_markdown_cell(text: str) -> str:
+    return text.replace("|", "/").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _format_maintenance_markdown(
+    *,
+    odometer_km: int,
+    session: SessionDetailRecord | None,
+    note: str | None,
+) -> str:
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    if session is not None and len(session.timestamp) >= 10:
+        date_str = session.timestamp[:10]
+
+    parts: list[str] = []
+    if session is not None:
+        if session.coolant_temp_c is not None:
+            parts.append(f"Coolant {session.coolant_temp_c:.0f} °C")
+        if session.voltage_v is not None:
+            parts.append(f"Batt/Alt {session.voltage_v:.2f} V")
+        if session.ltft is not None:
+            parts.append(f"LTFT {session.ltft:+.2f}%")
+        if session.dtcs:
+            dtc_codes = ", ".join(f"{d.code} ({d.ecu})" for d in session.dtcs)
+            parts.append(f"DTC: {dtc_codes}")
+        else:
+            parts.append("0 DTC attivi")
+        parts.append(f"Sessione #{session.id} [{session.source}]")
+
+    if note and note.strip():
+        parts.append(_sanitize_markdown_cell(note))
+
+    detail_str = "; ".join(parts) if parts else "Check OBD di routine"
+    km_fmt = f"{odometer_km:,}".replace(",", ".")
+    return f"| {date_str} | {km_fmt} km | Diagnosi OBD (YarisOBD) | {detail_str} |"
+
+
+def create_app(
+    *,
+    db_path: str | None = None,
+    api_key: str | None = None,
+    mock_mode: bool | None = None,
+    openrouter_api_key: str | None = None,
+    openrouter_model: str | None = None,
+    openrouter_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    """Build and configure the FastAPI application."""
+    resolved_mode: Literal["ble", "mock"] = (
+        "mock"
+        if (
+            mock_mode is True
+            or (
+                mock_mode is None
+                and os.getenv("YARIS_OBD_MOCK", "1").lower() in ("1", "true", "yes")
+            )
+        )
+        else "ble"
+    )
+    resolved_api_key = _resolve_api_key(api_key)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        storage = YarisStorage(db_path=db_path)
+        await storage.init_db_async()
+
+        transport = create_transport(mode=resolved_mode)
+        if resolved_mode == "mock":
+            await transport.connect()
+
+        analyst = OpenRouterAnalyst(
+            api_key=openrouter_api_key,
+            model=openrouter_model,
+            transport=openrouter_transport,
+        )
+        app.state.yaris = APIState(
+            storage=storage,
+            transport=transport,
+            analyst=analyst,
+            transport_mode=resolved_mode,
+            api_key=resolved_api_key,
+        )
+        try:
+            yield
+        finally:
+            await transport.disconnect()
+            storage.close()
+
+    app = FastAPI(
+        title="YarisOBD API",
+        description="HTTP REST API + SQLite Sync + OpenRouter Claude Haiku for Toyota Yaris XP130 (1KR-FE)",
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    def get_state() -> APIState:
+        return app.state.yaris
+
+    async def require_api_key(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        state: APIState = Depends(get_state),
+    ) -> None:
+        if not state.api_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="YARIS_API_KEY non configurata sul server.",
+            )
+        if not x_api_key or not hmac.compare_digest(
+            x_api_key.encode("utf-8"), state.api_key.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="X-API-Key mancante o non valida.",
+            )
+
+    @app.get("/health", response_model=HealthResponse, tags=["System"])
+    async def health(state: APIState = Depends(get_state)) -> HealthResponse:
+        db_ok = await state.storage.health_check()
+        latest_ble = await state.storage.get_latest_session(source="ble")
+        effective_mode: Literal["sync", "mock", "ble"] = (
+            "sync" if latest_ble is not None else state.transport_mode
+        )
+        return HealthResponse(
+            status="ok",
+            mode=effective_mode,
+            version=__version__,
+            latest_sync_at=latest_ble.timestamp if latest_ble else None,
+            db_ok=db_ok,
+        )
+
+    async def _ensure_transport(state: APIState) -> None:
+        if not state.transport.is_connected:
+            if state.transport_mode == "mock":
+                await state.transport.connect()
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Nessun dato reale sincronizzato e adattatore BLE non connesso.",
+                )
+
+    async def _serve_obd_report(
+        *,
+        state: APIState,
+        source: Literal["auto", "mock"],
+        summary_key: str,
+        session_attr: str,
+        collector: Callable[[ELM327Transport], Awaitable[_T]],
+    ) -> _T:
+        if source == "auto":
+            latest_ble = await state.storage.get_latest_session(
+                source="ble", required_report_key=summary_key
+            )
+            if latest_ble is not None:
+                cached = getattr(latest_ble, session_attr, None)
+                if cached is not None:
+                    return cached
+
+        if source == "mock" and state.transport_mode != "mock":
+            temp_mock = create_transport(mode="mock")
+            await temp_mock.connect()
+            try:
+                return await collector(temp_mock)
+            finally:
+                await temp_mock.disconnect()
+
+        await _ensure_transport(state)
+        try:
+            return await collector(state.transport)
+        except TransportError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/obd/status",
+        response_model=OBDStatusResponse,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_status(state: APIState = Depends(get_state)) -> OBDStatusResponse:
+        latest_ble = await state.storage.get_latest_session(source="ble")
+        if not state.transport.is_connected and state.transport_mode == "mock":
+            await state.transport.connect()
+        adapter = await state.transport.get_status()
+        return OBDStatusResponse(
+            data_source="sync" if latest_ble is not None else state.transport_mode,
+            last_sync_at=latest_ble.timestamp if latest_ble else None,
+            adapter=adapter,
+        )
+
+    @app.get(
+        "/api/obd/telemetry",
+        response_model=TelemetrySnapshot,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_telemetry(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> TelemetrySnapshot:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="telemetry_snapshot",
+            session_attr="telemetry_snapshot",
+            collector=collect_live_telemetry,
+        )
+
+    @app.get(
+        "/api/obd/dtcs",
+        response_model=MultiECUDiagnosticReport,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_dtcs(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> MultiECUDiagnosticReport:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="multi_ecu_report",
+            session_attr="multi_ecu_report",
+            collector=collect_multi_ecu_dtcs,
+        )
+
+    @app.get(
+        "/api/obd/readiness",
+        response_model=ReadinessReport,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_readiness(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> ReadinessReport:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="readiness_report",
+            session_attr="readiness_report",
+            collector=collect_readiness,
+        )
+
+    @app.get(
+        "/api/obd/hvac",
+        response_model=HVACDiagnosticsReport,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_hvac(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> HVACDiagnosticsReport:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="hvac_report",
+            session_attr="hvac_report",
+            collector=collect_hvac_diagnostics,
+        )
+
+    @app.get(
+        "/api/obd/freeze-frame",
+        response_model=FreezeFrameReport,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_freeze_frame(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> FreezeFrameReport:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="freeze_frame_report",
+            session_attr="freeze_frame_report",
+            collector=collect_freeze_frame,
+        )
+
+    @app.get(
+        "/api/obd/ecu-info",
+        response_model=ECUInfo,
+        dependencies=[Depends(require_api_key)],
+        tags=["OBD"],
+    )
+    async def obd_ecu_info(
+        source: Literal["auto", "mock"] = Query(default="auto"),
+        state: APIState = Depends(get_state),
+    ) -> ECUInfo:
+        return await _serve_obd_report(
+            state=state,
+            source=source,
+            summary_key="ecu_info",
+            session_attr="ecu_info",
+            collector=collect_ecu_info,
+        )
+
+    @app.post(
+        "/api/sessions/sync",
+        response_model=SessionDetailRecord,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_api_key)],
+        tags=["Sessions"],
+    )
+    async def sync_session(
+        payload: SessionSyncPayload,
+        state: APIState = Depends(get_state),
+    ) -> SessionDetailRecord:
+        if payload.timestamp is None:
+            payload = payload.model_copy(update={"timestamp": utc_now_iso()})
+        return await state.storage.save_synced_session(payload)
+
+    @app.get(
+        "/api/sessions",
+        response_model=list[SessionSummaryRecord],
+        dependencies=[Depends(require_api_key)],
+        tags=["Sessions"],
+    )
+    async def list_sessions(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        state: APIState = Depends(get_state),
+    ) -> list[SessionSummaryRecord]:
+        return await state.storage.list_sessions(limit=limit, offset=offset)
+
+    @app.get(
+        "/api/sessions/{session_id}",
+        response_model=SessionDetailRecord,
+        dependencies=[Depends(require_api_key)],
+        tags=["Sessions"],
+    )
+    async def get_session(
+        session_id: int,
+        state: APIState = Depends(get_state),
+    ) -> SessionDetailRecord:
+        session = await state.storage.get_session(session_id)
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Sessione {session_id} non trovata.",
+            )
+        return session
+
+    @app.post(
+        "/api/maintenance/log-entry",
+        response_model=MaintenanceLogResponse,
+        dependencies=[Depends(require_api_key)],
+        tags=["Maintenance"],
+    )
+    async def create_maintenance_log_entry(
+        req: MaintenanceLogRequest,
+        state: APIState = Depends(get_state),
+    ) -> MaintenanceLogResponse:
+        session: SessionDetailRecord | None = None
+        if req.session_id is not None:
+            session = await state.storage.get_session(req.session_id)
+            if session is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Sessione {req.session_id} non trovata.",
+                )
+        else:
+            session = await state.storage.get_latest_session(source=None)
+
+        row = _format_maintenance_markdown(
+            odometer_km=req.odometer_km,
+            session=session,
+            note=req.note,
+        )
+        return MaintenanceLogResponse(
+            odometer_km=req.odometer_km,
+            session_id=session.id if session else None,
+            markdown_row=row,
+        )
+
+    @app.post(
+        "/api/ai/analyze",
+        response_model=AIAnalyzeResponse,
+        dependencies=[Depends(require_api_key)],
+        tags=["AI"],
+    )
+    async def ai_analyze(
+        req: AIAnalyzeRequest,
+        state: APIState = Depends(get_state),
+    ) -> AIAnalyzeResponse:
+        session: SessionDetailRecord | None = None
+        if req.session_id is not None:
+            session = await state.storage.get_session(req.session_id)
+            if session is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Sessione {req.session_id} non trovata.",
+                )
+        elif req.include_latest_snapshot and (req.telemetry is None or req.dtcs is None):
+            session = await state.storage.get_latest_session(source="ble")
+            if session is None:
+                session = await state.storage.get_latest_session(source=None)
+
+        telemetry = req.telemetry
+        dtcs = req.dtcs
+        if (
+            req.include_latest_snapshot
+            and telemetry is None
+            and dtcs is None
+            and session is None
+            and state.transport_mode == "mock"
+        ):
+            await _ensure_transport(state)
+            telemetry = await collect_live_telemetry(state.transport)
+            dtcs = await collect_multi_ecu_dtcs(state.transport)
+
+        try:
+            answer, used_model = await state.analyst.analyze(
+                prompt=req.prompt,
+                telemetry=telemetry,
+                dtcs=dtcs,
+                session=session,
+            )
+        except AIConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except AIUpstreamError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+        return await state.storage.save_ai_analysis(
+            prompt=req.prompt,
+            response=answer,
+            model=used_model,
+            session_id=session.id if session else None,
+        )
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    """CLI entrypoint for yaris-obd-api HTTP server."""
+    load_dotenv()
+    host = os.getenv("YARIS_HOST", "0.0.0.0")
+    port = int(os.getenv("YARIS_PORT", "8095"))
+    uvicorn.run("yaris_obd_mcp.api_server:app", host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

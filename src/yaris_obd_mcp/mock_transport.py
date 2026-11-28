@@ -176,6 +176,10 @@ class MockELM327Transport(ELM327Transport):
             return self._format_single_frame("7E8", [0x47, 0x00])
         if cmd == "0A":
             return "NO DATA"
+        if cmd.startswith("0202"):
+            return self._format_single_frame("7E8", [0x42, 0x02, 0x00, 0x00, 0x00])
+        if cmd.startswith("02"):
+            return "NO DATA"
         if cmd.startswith("1902"):
             return self._format_single_frame("7E8", [0x7F, 0x19, 0x11])
 

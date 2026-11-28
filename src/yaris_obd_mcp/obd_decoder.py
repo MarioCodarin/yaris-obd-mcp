@@ -489,22 +489,24 @@ PID_SPECS: dict[str, PIDSpec] = {
 VERIFIED_1KRFE_PIDS: tuple[str, ...] = tuple(PID_SPECS.keys())
 
 
-def decode_pid_response(pid: str, raw: str) -> TelemetryReading:
-    """Decode an ELM327 response for a Mode 01 PID (e.g. '010C')."""
-    pid_norm = pid.strip().upper()
-    spec = PID_SPECS.get(pid_norm)
+def _decode_obd_pid(pid_input: str, raw: str, *, mode02: bool) -> TelemetryReading:
+    """Shared Mode 01 / Mode 02 Freeze Frame PID decoder."""
+    pid_norm = pid_input.strip().upper()[:4] if mode02 else pid_input.strip().upper()
+    spec_key = f"01{pid_norm[2:4]}" if (mode02 and len(pid_norm) >= 4) else pid_norm
+    spec = PID_SPECS.get(spec_key)
     if spec is None:
         return TelemetryReading(
             pid=pid_norm,
-            name=f"Unknown PID {pid_norm}",
+            name=f"Unknown {'Freeze Frame ' if mode02 else ''}PID {pid_norm}",
             raw_hex=raw.strip(),
             status="error",
-            note="PID non censito nel profilo 1KR-FE",
+            note=f"PID {'Freeze Frame ' if mode02 else ''}non censito nel profilo 1KR-FE",
         )
 
-    pid_num = int(pid_norm[2:4], 16)
+    pid_num = int(spec_key[2:4], 16)
+    expected_sid = 0x42 if mode02 else 0x41
     _, payload, neg = first_payload_for_service(
-        raw, 0x41, preferred_ecu="7E8", expected_subfunction=pid_num
+        raw, expected_sid, preferred_ecu="7E8", expected_subfunction=pid_num
     )
     if neg is not None:
         return TelemetryReading(
@@ -529,7 +531,8 @@ def decode_pid_response(pid: str, raw: str) -> TelemetryReading:
             note=err,
         )
 
-    if len(payload) < 2 + spec.data_bytes:
+    data_offset = (3 if len(payload) >= 3 + spec.data_bytes else 2) if mode02 else 2
+    if len(payload) < data_offset + spec.data_bytes:
         return TelemetryReading(
             pid=pid_norm,
             name=spec.name,
@@ -540,7 +543,7 @@ def decode_pid_response(pid: str, raw: str) -> TelemetryReading:
             note="Payload insufficiente nella risposta",
         )
 
-    data = list(payload[2 : 2 + spec.data_bytes])
+    data = list(payload[data_offset : data_offset + spec.data_bytes])
     value, sec_val, sec_unit = spec.decoder(data)
     status = "ok"
     note = None
@@ -559,6 +562,31 @@ def decode_pid_response(pid: str, raw: str) -> TelemetryReading:
         status=status,  # type: ignore[arg-type]
         note=note,
     )
+
+
+def decode_pid_response(pid: str, raw: str) -> TelemetryReading:
+    """Decode an ELM327 response for a Mode 01 PID (e.g. '010C')."""
+    return _decode_obd_pid(pid, raw, mode02=False)
+
+
+def decode_mode02_dtc(raw: str) -> str | None:
+    """Decode SAE J1979 Mode 02 PID 02 (Freeze Frame trigger DTC). Returns None if 0000 or NO DATA."""
+    _, payload, neg = first_payload_for_service(
+        raw, 0x42, preferred_ecu="7E8", expected_subfunction=0x02
+    )
+    if neg is not None or payload is None:
+        return None
+    # Mode 02 format: 42 02 <frame_num> <DTC_H> <DTC_L> (or 42 02 <DTC_H> <DTC_L>)
+    data = payload[3:] if len(payload) >= 5 else payload[2:]
+    if len(data) < 2 or (data[0] == 0 and data[1] == 0):
+        return None
+    code, _ = decode_dtc_bytes(data[0], data[1])
+    return code
+
+
+def decode_mode02_pid_response(pid_mode02: str, raw: str) -> TelemetryReading:
+    """Decode an ELM327 Mode 02 Freeze Frame PID response (e.g. '020500' or '0205')."""
+    return _decode_obd_pid(pid_mode02, raw, mode02=True)
 
 
 def decode_readiness_0101(raw: str) -> ReadinessReport:

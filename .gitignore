@@ -16,4 +16,5 @@ htmlcov/
 # Environment & macOS metadata
 .env
 .env.*
+!.env.example
 .DS_Store

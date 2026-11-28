@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal
-from pydantic import BaseModel, Field
+from typing import Any, Literal
+from pydantic import BaseModel, Field, field_validator
 
 
 class ECUMapping(BaseModel):
@@ -252,3 +252,149 @@ class AdapterStatus(BaseModel):
     elm_version: str | None = None
     adapter_voltage: str | None = None
     vehicle_profile: VehicleProfile = Field(default_factory=lambda: YARIS_PROFILE)
+
+
+class FreezeFrameReport(BaseModel):
+    """OBD-II Mode 02 Freeze Frame snapshot captured at last ECM DTC trigger."""
+
+    vehicle: str = YARIS_PROFILE.model
+    dtc_code: str | None = None
+    readings: list[TelemetryReading] = Field(default_factory=list)
+    raw_responses: dict[str, str] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+
+
+class TelemetrySampleInput(BaseModel):
+    """Time-series telemetry sample recorded in-car or mocked."""
+
+    timestamp: str
+    rpm: float | None = None
+    coolant_temp_c: float | None = None
+    stft: float | None = None
+    ltft: float | None = None
+    map_kpa: float | None = None
+    voltage_v: float | None = None
+    throttle_pct: float | None = None
+    raw_json: dict[str, Any] = Field(default_factory=dict)
+
+
+class TelemetrySampleRecord(TelemetrySampleInput):
+    """Persisted SQLite telemetry sample row."""
+
+    id: int
+    session_id: int
+
+
+class DTCSnapshotItem(BaseModel):
+    """Flattened DTC record stored in SQLite for historical queries."""
+
+    ecu: str
+    code: str
+    status: str
+    description: str
+    raw_json: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionSyncPayload(BaseModel):
+    """Payload sent by YarisOBD iOS app (POST /api/sessions/sync)."""
+
+    timestamp: str | None = None
+    odometer_km: int | None = Field(default=None, ge=0)
+    source: Literal["ble", "remote_http", "mock"] = "ble"
+    telemetry: TelemetrySnapshot | None = None
+    samples: list[TelemetrySampleInput] = Field(default_factory=list)
+    dtcs: MultiECUDiagnosticReport | None = None
+    readiness: ReadinessReport | None = None
+    hvac: HVACDiagnosticsReport | None = None
+    freeze_frame: FreezeFrameReport | None = None
+    notes: str | None = None
+
+
+class SessionSummaryRecord(BaseModel):
+    """Summary metadata for a stored diagnostic session."""
+
+    id: int
+    timestamp: str
+    odometer_km: int | None = None
+    source: Literal["ble", "remote_http", "mock"]
+    dtc_count: int = 0
+    sample_count: int = 0
+    coolant_temp_c: float | None = None
+    voltage_v: float | None = None
+    ltft: float | None = None
+    notes: str | None = None
+
+
+class SessionDetailRecord(SessionSummaryRecord):
+    """Full stored session including samples, DTCs, and last diagnostic snapshots."""
+
+    samples: list[TelemetrySampleRecord] = Field(default_factory=list)
+    dtcs: list[DTCSnapshotItem] = Field(default_factory=list)
+    telemetry_snapshot: TelemetrySnapshot | None = None
+    multi_ecu_report: MultiECUDiagnosticReport | None = None
+    readiness_report: ReadinessReport | None = None
+    hvac_report: HVACDiagnosticsReport | None = None
+    freeze_frame_report: FreezeFrameReport | None = None
+
+
+class MaintenanceLogRequest(BaseModel):
+    """Request to format a Markdown entry for 04_Registro_interventi.md."""
+
+    odometer_km: int = Field(ge=0)
+    session_id: int | None = None
+    note: str | None = None
+
+
+class MaintenanceLogResponse(BaseModel):
+    """Formatted Markdown line ready for 04_Registro_interventi.md."""
+
+    odometer_km: int
+    session_id: int | None = None
+    markdown_row: str
+
+
+class AIAnalyzeRequest(BaseModel):
+    """Request for technical analysis via OpenRouter Claude Haiku."""
+
+    prompt: str
+    session_id: int | None = None
+    include_latest_snapshot: bool = True
+    telemetry: TelemetrySnapshot | None = None
+    dtcs: MultiECUDiagnosticReport | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def _prompt_must_not_be_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Il prompt AI non può essere vuoto.")
+        return stripped
+
+
+class AIAnalyzeResponse(BaseModel):
+    """Response from OpenRouter Claude Haiku technical analyst."""
+
+    analysis_id: int
+    session_id: int | None = None
+    timestamp: str
+    model: str
+    prompt: str
+    response: str
+
+
+class HealthResponse(BaseModel):
+    """Public health status response."""
+
+    status: Literal["ok"] = "ok"
+    mode: Literal["sync", "mock", "ble"]
+    version: str
+    latest_sync_at: str | None = None
+    db_ok: bool = True
+
+
+class OBDStatusResponse(BaseModel):
+    """API wrapper around AdapterStatus + sync state."""
+
+    data_source: Literal["sync", "mock", "ble"]
+    last_sync_at: str | None = None
+    adapter: AdapterStatus

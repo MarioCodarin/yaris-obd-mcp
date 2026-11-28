@@ -78,3 +78,35 @@ Per testare senza auto connessa, aggiungi `"--mock"` agli `args`.
 | `scan_all_ecus_dtcs` | Scansione multi-centralina `7E0→7E8`, `7B0→7B8`, `7C4→7CC` (rileva `B1423`) |
 | `read_hvac_diagnostics` | Diagnostica dedicata `7C4→7CC` con probing sicuro Mode `21` e note `B1423` |
 | `send_raw_obd_command` | Invio comandi AT/OBD/UDS read-only (scrittura/clear bloccati di default) |
+| `get_latest_synced_session` | Legge da SQLite l'ultima sessione sincronizzata dall'app iOS `YarisOBD` |
+
+## HTTP API (`yaris-obd-api`) + SQLite + OpenRouter Claude Haiku
+
+Il server espone anche un bridge HTTP REST (FastAPI + Uvicorn) con persistenza SQLite e integrazione OpenRouter (`anthropic/claude-3.5-haiku`):
+
+- **Avvio locale HTTP:**
+  ```bash
+  cp .env.example .env
+  # imposta YARIS_API_KEY e OPENROUTER_API_KEY in .env
+  uv run yaris-obd-api
+  ```
+- **Endpoint principali:**
+  - `GET /health` (pubblico)
+  - `GET /api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame}` (protetti da `X-API-Key`)
+  - `POST /api/sessions/sync`, `GET /api/sessions`, `GET /api/sessions/{id}`
+  - `POST /api/maintenance/log-entry` (genera riga Markdown per `04_Registro_interventi.md`)
+  - `POST /api/ai/analyze` (chiama OpenRouter Claude Haiku con telemetria/DTC e salva in `ai_analyses`)
+
+### Configurazione `OPENROUTER_API_KEY` sul VPS (`37.27.13.233:8095`)
+
+Per abilitare le analisi AI sul VPS in produzione, imposta la tua chiave OpenRouter in `/opt/yaris-obd-mcp/.env` e riavvia **solo** `yaris-obd-api`:
+
+```bash
+ssh root@37.27.13.233 'sed -i "s|^OPENROUTER_API_KEY=.*|OPENROUTER_API_KEY=sk-or-v1-INSERISCI_QUI_LA_TUA_CHIAVE|" /opt/yaris-obd-mcp/.env && systemctl restart yaris-obd-api && systemctl status yaris-obd-api --no-pager'
+```
+
+### App iOS SwiftUI (`YarisOBD`)
+
+Il client nativo iOS 17+ si trova nella repository dedicata `/Users/mariocodarin/Documents/Yaris/ios-app/YarisOBD` e include in `YarisOBD/Info.plist`:
+- `NSBluetoothAlwaysUsageDescription` per il Vgate iCar2 BLE
+- `NSAppTransportSecurity` → `NSExceptionDomains` → `37.27.13.233` (`NSExceptionAllowsInsecureHTTPLoads = true`) per HTTP diretto verso la porta `8095`.

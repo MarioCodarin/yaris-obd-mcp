@@ -1,0 +1,416 @@
+"""Tests for SQLite storage, FastAPI HTTP endpoints, Mode 02 freeze frame, and OpenRouter AI."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import httpx
+import pytest
+
+from yaris_obd_mcp.ai_analyst import OPENROUTER_URL, YARIS_SYSTEM_PROMPT
+from yaris_obd_mcp.api_server import create_app
+from yaris_obd_mcp.diagnostics import collect_freeze_frame
+from yaris_obd_mcp.mock_transport import MockELM327Transport
+from yaris_obd_mcp.models import (
+    DiagnosticTroubleCode,
+    ECUScanResult,
+    MultiECUDiagnosticReport,
+    SessionSyncPayload,
+    TelemetryReading,
+    TelemetrySampleInput,
+    TelemetrySnapshot,
+)
+from yaris_obd_mcp.obd_decoder import decode_mode02_dtc, decode_mode02_pid_response
+from yaris_obd_mcp.storage import YarisStorage
+
+
+def test_mode02_freeze_frame_decoding() -> None:
+    assert decode_mode02_dtc("7E8 05 42 02 00 00 00") is None
+    assert decode_mode02_dtc("7E8 05 42 02 00 01 71") == "P0171"
+
+    coolant = decode_mode02_pid_response("020500", "7E8 04 42 05 00 80")
+    assert coolant.pid == "0205"
+    assert coolant.value == 88
+    assert coolant.status == "ok"
+
+    rpm = decode_mode02_pid_response("020C00", "7E8 05 42 0C 00 0D 6C")
+    assert rpm.pid == "020C"
+    assert rpm.value == 859.0
+
+
+@pytest.mark.asyncio
+async def test_sqlite_storage_lifecycle(tmp_path: Path) -> None:
+    db_file = tmp_path / "test_yaris.db"
+    storage = YarisStorage(db_path=db_file)
+    await storage.init_db_async()
+    try:
+        assert await storage.health_check() is True
+
+        payload = SessionSyncPayload(
+            timestamp="2026-11-28T19:30:00+00:00",
+            odometer_km=129750,
+            source="ble",
+            telemetry=TelemetrySnapshot(
+                readings=[
+                    TelemetryReading(pid="0105", name="Engine Coolant Temperature", value=89, unit="°C"),
+                    TelemetryReading(pid="010C", name="Engine RPM", value=820.0, unit="rpm"),
+                    TelemetryReading(pid="0142", name="Control Module Voltage", value=14.12, unit="V"),
+                ]
+            ),
+            samples=[
+                TelemetrySampleInput(
+                    timestamp="2026-11-28T19:29:58+00:00",
+                    rpm=815.0,
+                    coolant_temp_c=88.0,
+                    stft=1.56,
+                    ltft=-0.78,
+                    map_kpa=28.0,
+                    voltage_v=14.10,
+                    throttle_pct=14.5,
+                    raw_json={"sample": 1},
+                ),
+                TelemetrySampleInput(
+                    timestamp="2026-11-28T19:30:00+00:00",
+                    rpm=820.0,
+                    coolant_temp_c=89.0,
+                    stft=2.34,
+                    ltft=-0.78,
+                    map_kpa=27.0,
+                    voltage_v=14.12,
+                    throttle_pct=14.9,
+                    raw_json={"sample": 2},
+                ),
+            ],
+            dtcs=MultiECUDiagnosticReport(
+                total_dtcs=1,
+                ecu_results=[
+                    ECUScanResult(
+                        ecu_key="hvac",
+                        ecu_name="Climate / Heater (HVAC)",
+                        tx_header="7C4",
+                        rx_header="7CC",
+                        dtcs=[
+                            DiagnosticTroubleCode(
+                                code="B1423",
+                                raw_bytes="94 23",
+                                category="Body",
+                                state="confirmed",
+                                description="Open in Pressure Sensor Circuit / Abnormal Refrigerant Pressure (A/C Amplifier)",
+                            )
+                        ],
+                    )
+                ],
+            ),
+            notes="Test su strada caldo",
+        )
+
+        saved = await storage.save_synced_session(payload)
+        assert saved.id == 1
+        assert saved.odometer_km == 129750
+        assert saved.source == "ble"
+        assert saved.dtc_count == 1
+        assert saved.sample_count == 2
+        assert saved.coolant_temp_c == 89.0
+        assert saved.voltage_v == 14.12
+        assert saved.ltft == -0.78
+        assert len(saved.samples) == 2
+        assert saved.dtcs[0].code == "B1423"
+
+        sessions = await storage.list_sessions()
+        assert len(sessions) == 1
+        assert sessions[0].id == saved.id
+
+        latest = await storage.get_latest_session(source="ble")
+        assert latest is not None
+        assert latest.id == saved.id
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_fastapi_endpoints_auth_sync_and_openrouter_mock(tmp_path: Path) -> None:
+    db_file = tmp_path / "api_yaris.db"
+    captured_requests: list[dict] = []
+
+    def mock_openrouter_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == OPENROUTER_URL
+        assert request.headers["Authorization"] == "Bearer test-or-key"
+        assert request.headers["HTTP-Referer"] == "http://37.27.13.233"
+        assert request.headers["X-Title"] == "YarisOBD"
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-123",
+                "model": "anthropic/claude-3.5-haiku",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Motore 1KR-FE in ottimo stato: refrigerante 90 °C e tensione 14.18 V nella norma. Il DTC B1423 riguarda il circuito pressione A/C R134a (officina).",
+                        }
+                    }
+                ],
+            },
+        )
+
+    app = create_app(
+        db_path=str(db_file),
+        api_key="super-secret-yaris-key",
+        mock_mode=True,
+        openrouter_api_key="test-or-key",
+        openrouter_model="anthropic/claude-3.5-haiku",
+        openrouter_transport=httpx.MockTransport(mock_openrouter_handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Public /health
+            health = await client.get("/health")
+            assert health.status_code == 200
+            h_data = health.json()
+            assert h_data["status"] == "ok"
+            assert h_data["mode"] == "mock"
+            assert h_data["db_ok"] is True
+
+            # 2. Protected route without or with wrong X-API-Key
+            unauth = await client.get("/api/obd/telemetry")
+            assert unauth.status_code == 401
+            bad_auth = await client.get("/api/obd/telemetry", headers={"X-API-Key": "wrong"})
+            assert bad_auth.status_code == 401
+
+            headers = {"X-API-Key": "super-secret-yaris-key"}
+
+            # 3. Initial mock OBD endpoints
+            status_res = await client.get("/api/obd/status", headers=headers)
+            assert status_res.status_code == 200
+            assert status_res.json()["data_source"] == "mock"
+
+            tel_res = await client.get("/api/obd/telemetry", headers=headers)
+            assert tel_res.status_code == 200
+            assert any(r["pid"] == "0105" and r["value"] == 55 for r in tel_res.json()["readings"])
+
+            dtcs_res = await client.get("/api/obd/dtcs", headers=headers)
+            assert dtcs_res.status_code == 200
+            assert dtcs_res.json()["total_dtcs"] == 1
+
+            readiness_res = await client.get("/api/obd/readiness", headers=headers)
+            assert readiness_res.status_code == 200
+            assert readiness_res.json()["mil_on"] is False
+
+            hvac_res = await client.get("/api/obd/hvac", headers=headers)
+            assert hvac_res.status_code == 200
+            assert hvac_res.json()["dtcs"][0]["code"] == "B1423"
+
+            ff_res = await client.get("/api/obd/freeze-frame", headers=headers)
+            assert ff_res.status_code == 200
+            assert ff_res.json()["dtc_code"] is None
+
+            ecu_res = await client.get("/api/obd/ecu-info", headers=headers)
+            assert ecu_res.status_code == 200
+            assert ecu_res.json()["calibration_id"] == "30DA4100"
+            assert ecu_res.json()["cvn"] == "0F0D1224"
+
+            # 4. Sync a real BLE session from iPhone app
+            sync_payload = {
+                "timestamp": "2026-11-28T20:00:00+00:00",
+                "odometer_km": 129810,
+                "source": "ble",
+                "telemetry": {
+                    "readings": [
+                        {"pid": "0105", "name": "Engine Coolant Temperature", "value": 90, "unit": "°C", "status": "ok"},
+                        {"pid": "010C", "name": "Engine RPM", "value": 780.0, "unit": "rpm", "status": "ok"},
+                        {"pid": "0142", "name": "Control Module Voltage", "value": 14.18, "unit": "V", "status": "ok"},
+                        {"pid": "0107", "name": "Long Term Fuel Trim (LTFT Bank 1)", "value": -1.56, "unit": "%", "status": "ok"},
+                    ],
+                    "summary_notes": ["Motore a regime termico sano"],
+                },
+                "dtcs": {
+                    "total_dtcs": 1,
+                    "ecu_results": [
+                        {
+                            "ecu_key": "hvac",
+                            "ecu_name": "Climate / Heater (HVAC)",
+                            "tx_header": "7C4",
+                            "rx_header": "7CC",
+                            "dtcs": [
+                                {
+                                    "code": "B1423",
+                                    "raw_bytes": "94 23",
+                                    "category": "Body",
+                                    "state": "confirmed",
+                                    "description": "Open in Pressure Sensor Circuit / Abnormal Refrigerant Pressure",
+                                }
+                            ],
+                        }
+                    ],
+                },
+                "notes": "Giro serale post-riscaldamento",
+            }
+            sync_res = await client.post("/api/sessions/sync", json=sync_payload, headers=headers)
+            assert sync_res.status_code == 201
+            synced = sync_res.json()
+            assert synced["id"] == 1
+            assert synced["coolant_temp_c"] == 90.0
+
+            # /health now reflects sync mode
+            health_after = (await client.get("/health")).json()
+            assert health_after["mode"] == "sync"
+            assert health_after["latest_sync_at"] == "2026-11-28T20:00:00+00:00"
+
+            # /api/obd/telemetry now serves the latest real BLE snapshot (and ?source=mock still works)
+            live_after = (await client.get("/api/obd/telemetry", headers=headers)).json()
+            assert any(r["pid"] == "0105" and r["value"] == 90 for r in live_after["readings"])
+            mock_forced = (await client.get("/api/obd/telemetry?source=mock", headers=headers)).json()
+            assert any(r["pid"] == "0105" and r["value"] == 55 for r in mock_forced["readings"])
+
+            # /api/sessions & /api/sessions/{id}
+            sess_list = (await client.get("/api/sessions", headers=headers)).json()
+            assert len(sess_list) == 1
+            sess_detail = (await client.get("/api/sessions/1", headers=headers)).json()
+            assert sess_detail["odometer_km"] == 129810
+
+            # /api/maintenance/log-entry
+            log_res = await client.post(
+                "/api/maintenance/log-entry",
+                json={"odometer_km": 129810, "session_id": 1, "note": "Controllo serale"},
+                headers=headers,
+            )
+            assert log_res.status_code == 200
+            md_row = log_res.json()["markdown_row"]
+            assert "| 2026-11-28 | 129.810 km |" in md_row
+            assert "B1423" in md_row
+            assert "Coolant 90 °C" in md_row
+
+            # 5. /api/ai/analyze (mocked OpenRouter)
+            ai_res = await client.post(
+                "/api/ai/analyze",
+                json={"prompt": "Analizza lo stato del motore e il DTC B1423"},
+                headers=headers,
+            )
+            assert ai_res.status_code == 200
+            ai_data = ai_res.json()
+            assert ai_data["model"] == "anthropic/claude-3.5-haiku"
+            assert "1KR-FE" in ai_data["response"]
+            assert len(captured_requests) == 1
+            assert captured_requests[0]["model"] == "anthropic/claude-3.5-haiku"
+            assert captured_requests[0]["messages"][0]["content"] == YARIS_SYSTEM_PROMPT
+            assert "129810 km" in captured_requests[0]["messages"][1]["content"]
+            assert "B1423" in captured_requests[0]["messages"][1]["content"]
+
+    # Verify SQLite ai_analyses table persisted the interaction
+    conn = sqlite3.connect(str(db_file))
+    rows = conn.execute("SELECT prompt, response, model FROM ai_analyses").fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0][2] == "anthropic/claude-3.5-haiku"
+
+
+@pytest.mark.asyncio
+async def test_api_edge_cases_and_error_mappings(tmp_path: Path) -> None:
+    db_file = tmp_path / "edge_yaris.db"
+
+    # 1. Placeholder / unconfigured API key returns 503
+    unconfigured_app = create_app(
+        db_path=str(db_file),
+        api_key="REPLACE_WITH_RANDOM_API_KEY",
+        mock_mode=True,
+    )
+    async with unconfigured_app.router.lifespan_context(unconfigured_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=unconfigured_app), base_url="http://testserver"
+        ) as client:
+            res = await client.get("/api/obd/status", headers={"X-API-Key": "REPLACE_WITH_RANDOM_API_KEY"})
+            assert res.status_code == 503
+
+    # 2. Non-ASCII X-API-Key returns 401 (never 500), malformed OpenRouter JSON returns 502,
+    #    synthesized sample uses flat string raw_json, and markdown pipe is sanitized
+    def bad_openrouter_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>gateway error</html>")
+
+    app = create_app(
+        db_path=str(db_file),
+        api_key="valid-key",
+        mock_mode=True,
+        openrouter_api_key="test-or-key",
+        openrouter_transport=httpx.MockTransport(bad_openrouter_handler),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            non_ascii = await client.get(
+                "/api/obd/status",
+                headers=[(b"x-api-key", "chiave-è-non-ascii".encode("latin-1"))],
+            )
+            assert non_ascii.status_code == 401
+
+            headers = {"X-API-Key": "valid-key"}
+            sync_res = await client.post(
+                "/api/sessions/sync",
+                json={
+                    "source": "ble",
+                    "odometer_km": 129900,
+                    "telemetry": {
+                        "ecu_header": "7E8",
+                        "readings": [{"pid": "0105", "name": "Coolant", "value": 88, "unit": "°C"}],
+                    },
+                },
+                headers=headers,
+            )
+            assert sync_res.status_code == 201
+            samples = sync_res.json()["samples"]
+            assert len(samples) == 1
+            assert samples[0]["raw_json"] == {"ecu": "7E8"}
+
+            # 404 on unknown session
+            assert (await client.get("/api/sessions/999", headers=headers)).status_code == 404
+
+            # 422 on blank prompt and negative odometer
+            assert (await client.post("/api/ai/analyze", json={"prompt": "   "}, headers=headers)).status_code == 422
+            assert (
+                await client.post(
+                    "/api/maintenance/log-entry", json={"odometer_km": -5}, headers=headers
+                )
+            ).status_code == 422
+
+            # Markdown pipe sanitization
+            log_res = await client.post(
+                "/api/maintenance/log-entry",
+                json={"odometer_km": 129900, "session_id": 1, "note": "Test | pipe\nline2"},
+                headers=headers,
+            )
+            assert log_res.status_code == 200
+            assert "Test / pipe line2" in log_res.json()["markdown_row"]
+
+            # 502 on malformed OpenRouter JSON
+            ai_err = await client.post(
+                "/api/ai/analyze", json={"prompt": "Come sta la Yaris?"}, headers=headers
+            )
+            assert ai_err.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_collect_freeze_frame_with_active_dtc() -> None:
+    class FreezeFrameMock(MockELM327Transport):
+        def _handle_ecm_command(self, cmd: str) -> str:
+            if cmd == "020200":
+                return self._format_single_frame("7E8", [0x42, 0x02, 0x00, 0x01, 0x71])
+            if cmd == "020500":
+                return self._format_single_frame("7E8", [0x42, 0x05, 0x00, 0x82])
+            if cmd == "020C00":
+                return self._format_single_frame("7E8", [0x42, 0x0C, 0x00, 0x0D, 0x6C])
+            return super()._handle_ecm_command(cmd)
+
+    t = FreezeFrameMock()
+    await t.connect()
+    ff = await collect_freeze_frame(t)
+    assert ff.dtc_code == "P0171"
+    by_pid = {r.pid: r for r in ff.readings}
+    assert by_pid["0205"].value == 90
+    assert by_pid["020C"].value == 859.0
+

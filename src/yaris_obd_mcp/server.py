@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
 
+from dotenv import load_dotenv
 from mcp.server.mcpserver import Context, MCPServer
 
 from yaris_obd_mcp.diagnostics import (
@@ -30,8 +31,10 @@ from yaris_obd_mcp.models import (
     HVACDiagnosticsReport,
     MultiECUDiagnosticReport,
     ReadinessReport,
+    SessionDetailRecord,
     TelemetrySnapshot,
 )
+from yaris_obd_mcp.storage import YarisStorage
 from yaris_obd_mcp.transport import (
     AdapterNotConnectedError,
     ELM327Transport,
@@ -270,6 +273,33 @@ def create_server(
             "rx_header": clean_rx,
             "raw_response": raw,
         }
+
+    @server.tool()
+    async def get_latest_synced_session(
+        ctx: Context,
+        source: Literal["ble", "mock", "any"] = "ble",
+    ) -> SessionDetailRecord | dict[str, str | bool]:
+        """Legge dal database SQLite l'ultima sessione sincronizzata dall'app iOS YarisOBD."""
+        _ = ctx
+        load_dotenv()
+        storage = YarisStorage()
+        if not storage.db_path.exists():
+            return {
+                "found": False,
+                "message": "Nessun database SQLite ancora creato.",
+            }
+        await storage.init_db_async()
+        try:
+            filter_src = None if source == "any" else source
+            latest = await storage.get_latest_session(source=filter_src)
+            if latest is None:
+                return {
+                    "found": False,
+                    "message": "Nessuna sessione sincronizzata trovata nel database SQLite.",
+                }
+            return latest
+        finally:
+            storage.close()
 
     return server
 
