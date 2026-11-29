@@ -78,6 +78,10 @@ class _JsonLineFormatter(logging.Formatter):
         message = record.getMessage()
         if record.exc_info:
             message = message + chr(10) + self.formatException(record.exc_info)
+        # Lone surrogates (surrogateescape decoding of bad bytes) are not encodable
+        # to UTF-8 and would make the handler drop the whole record with a
+        # "--- Logging error ---" traceback on stderr. Replace them instead.
+        message = message.encode("utf-8", "replace").decode("utf-8")
         return json.dumps(
             {
                 "ts": datetime.fromtimestamp(record.created).strftime("%Y-%m-%dT%H:%M:%S"),
@@ -90,36 +94,49 @@ class _JsonLineFormatter(logging.Formatter):
 
 
 def _setup_file_logging() -> None:
-    """Attach the rotating JSON-line handler once per log file, per process."""
+    """Attach the rotating JSON-line handler to every configured logger.
+
+    Reuses an already-created handler for this file and re-attaches it to any
+    logger that lost it, because `uvicorn.Config()` runs `dictConfig`, which
+    strips every existing handler from `uvicorn.error` after module import.
+    Calling this again after uvicorn reconfigures logging heals that state.
+    """
     log_dir = _log_dir()
     target = (log_dir / _LOG_FILENAME).resolve()
 
+    handler: logging.Handler | None = None
     for name in _LOG_LOGGERS:
         for existing in logging.getLogger(name).handlers:
             attached = Path(getattr(existing, "baseFilename", "") or "").resolve()
             if attached == target:
-                return  # already attached — create_app() may run several times
+                handler = existing
+                break
+        if handler is not None:
+            break
 
-    try:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(
-            target,
-            maxBytes=2 * 1024 * 1024,  # 2 MB per file
-            backupCount=_LOG_BACKUPS,  # error.log + error.log.1 … .5 → 10 MB max
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        # Non-fatal: without a writable dir the API still serves, only /api/logs/errors stays empty
-        logging.getLogger("yaris_obd_mcp.api").warning(
-            "Could not create file log handler in %s: %s", log_dir, exc
-        )
-        return
+    if handler is None:
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                target,
+                maxBytes=2 * 1024 * 1024,  # 2 MB per file
+                backupCount=_LOG_BACKUPS,  # error.log + .1 … .5 → 6 files, 12 MB max
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            # Non-fatal: without a writable dir the API still serves, only /api/logs/errors stays empty
+            logging.getLogger("yaris_obd_mcp.api").warning(
+                "Could not create file log handler in %s: %s", log_dir, exc
+            )
+            return
+        handler.setLevel(logging.WARNING)
+        handler.setFormatter(_JsonLineFormatter())
+        handler._yaris_rotating = True  # type: ignore[attr-defined]
 
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(_JsonLineFormatter())
-    handler._yaris_rotating = True  # type: ignore[attr-defined]
     for name in _LOG_LOGGERS:
-        logging.getLogger(name).addHandler(handler)
+        lg = logging.getLogger(name)
+        if handler not in lg.handlers:
+            lg.addHandler(handler)
 
 
 def _detach_file_logging() -> None:
@@ -330,13 +347,15 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
     ) -> list[ErrorLogEntry]:
         """Return the last N WARNING/ERROR lines, newest first, across the rotations."""
-        lines = _tail_log_lines(limit)
+        # Scan a wider window so malformed lines do not shrink the caller's page.
         result: list[ErrorLogEntry] = []
-        for line in reversed(lines[-limit:]):
+        for line in reversed(_tail_log_lines(limit * (_LOG_BACKUPS + 1))):
             try:
                 result.append(ErrorLogEntry.model_validate_json(line))
             except Exception:
-                pass  # skip malformed lines
+                continue  # skip malformed lines
+            if len(result) >= limit:
+                break
         return result
 
     async def _ensure_transport(state: APIState) -> None:
@@ -661,7 +680,12 @@ def main() -> None:
     load_dotenv()
     host = os.getenv("YARIS_HOST", "0.0.0.0")
     port = int(os.getenv("YARIS_PORT", "8095"))
-    uvicorn.run("yaris_obd_mcp.api_server:app", host=host, port=port, log_level="info")
+    config = uvicorn.Config("yaris_obd_mcp.api_server:app", host=host, port=port, log_level="info")
+    # uvicorn.Config() runs logging.config.dictConfig, which strips every handler
+    # from "uvicorn.error" after this module already attached one at import time.
+    # Re-attach here so uvicorn's own ERROR records also reach error.log.
+    _setup_file_logging()
+    uvicorn.Server(config).run()
 
 
 if __name__ == "__main__":

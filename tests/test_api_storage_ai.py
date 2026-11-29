@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.requests import Request as StarletteRequest
+from fastapi import HTTPException
 
 from yaris_obd_mcp.ai_analyst import OPENROUTER_URL, YARIS_SYSTEM_PROMPT
 from yaris_obd_mcp.api_server import _detach_file_logging, create_app
@@ -478,23 +478,19 @@ async def test_error_log_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                 # 3. A WARNING carrying quotes and a newline stays one valid JSON line
                 storage_logger.warning('DB write failed: "quota" 100%\nsecond row')
 
-                # 4. The unhandled-exception path logs through the same JSON formatter
-                scope = {
-                    "type": "http",
-                    "http_version": "1.1",
-                    "method": "GET",
-                    "scheme": "http",
-                    "path": "/boom",
-                    "raw_path": b"/boom",
-                    "query_string": b"",
-                    "root_path": "",
-                    "headers": [],
-                    "server": ("testserver", 80),
-                    "client": ("127.0.0.1", 12345),
-                }
-                unhandled = app.exception_handlers[Exception]
-                boom = await unhandled(StarletteRequest(scope), RuntimeError('boom "quoted"'))
-                assert boom.status_code == 500
+                # 4. The unhandled-exception path logs through the same JSON formatter.
+                #    Driven through a real route so ServerErrorMiddleware is exercised
+                #    (test_unhandled_exception_serves_500_and_logs asserts the response).
+                @app.get("/__log_probe")
+                async def _log_probe() -> None:
+                    raise RuntimeError('boom "quoted"')
+
+                boom_client = httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                )
+                async with boom_client as bc:
+                    assert (await bc.get("/__log_probe")).status_code == 500
 
                 res = await client.get("/api/logs/errors?limit=50", headers=headers)
                 assert res.status_code == 200
@@ -514,11 +510,22 @@ async def test_error_log_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                 assert '"quota" 100%' in warning_entry["msg"]
                 assert "\n" in warning_entry["msg"]
 
+                # 4b. A lone surrogate cannot be UTF-8 encoded; the record must
+                #     still land in the file instead of being dropped with a
+                #     "--- Logging error ---" traceback.
+                storage_logger.warning("bad bytes \ud800 tail")
+
                 # 5. limit is honoured
                 limited = await client.get("/api/logs/errors?limit=1", headers=headers)
                 assert limited.status_code == 200
                 assert len(limited.json()) == 1
-                assert limited.json()[0]["level"] == "ERROR"
+                assert limited.json()[0]["level"] == "WARNING"
+                assert "tail" in limited.json()[0]["msg"]
+
+                surrogate = await client.get("/api/logs/errors?limit=50", headers=headers)
+                assert any("tail" in e["msg"] for e in surrogate.json()), (
+                    "a lone surrogate must be replaced, not drop the record"
+                )
 
                 # 6. Out-of-range limit is rejected by validation
                 assert (await client.get("/api/logs/errors?limit=0", headers=headers)).status_code == 422
@@ -532,6 +539,85 @@ async def test_error_log_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                 rotated_res = await client.get("/api/logs/errors?limit=50", headers=headers)
                 assert rotated_res.status_code == 200
                 assert rotated_res.json()[-1]["logger"] == "yaris_obd_mcp.rotated"
+    finally:
+        _detach_file_logging()
+
+
+@pytest.mark.asyncio
+async def test_unhandled_exception_serves_500_and_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A route raising an unhandled error answers 500 with the Italian body and logs once."""
+    monkeypatch.setenv("YARIS_LOG_DIR", str(tmp_path / "logs"))
+    app = create_app(db_path=str(tmp_path / "boom.db"), api_key="k", mock_mode=True)
+
+    @app.get("/__boom")
+    async def _boom() -> None:
+        raise RuntimeError("kaboom from route")
+
+    @app.get("/__http409")
+    async def _conflict() -> None:
+        raise HTTPException(status_code=409, detail="conflict stays")
+
+    try:
+        async with app.router.lifespan_context(app):
+            # raise_app_exceptions=False mirrors a real server: Starlette re-raises
+            # after the handler writes the response, so the client sees the 500.
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                boom = await client.get("/__boom")
+                assert boom.status_code == 500
+                assert boom.json() == {"detail": "Errore interno del server."}
+
+                # HTTPException is handled by ExceptionMiddleware, never by the
+                # Exception handler, so its status and detail must survive intact.
+                conflict = await client.get("/__http409")
+                assert conflict.status_code == 409
+                assert conflict.json() == {"detail": "conflict stays"}
+
+                # The connection still works after the re-raise.
+                assert (await client.get("/health")).status_code == 200
+
+                logs = await client.get("/api/logs/errors?limit=10", headers={"X-API-Key": "k"})
+                assert logs.status_code == 200
+                entries = logs.json()
+                assert len(entries) == 1, "only the unhandled error is logged"
+                assert entries[0]["level"] == "ERROR"
+                assert entries[0]["msg"].startswith("Unhandled RuntimeError on /__boom")
+                assert "kaboom from route" in entries[0]["msg"]
+                assert "Traceback" in entries[0]["msg"], "traceback is preserved inside msg"
+    finally:
+        _detach_file_logging()
+
+
+@pytest.mark.asyncio
+async def test_error_log_limit_survives_malformed_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed lines are skipped, not counted against the caller's limit."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True)
+    monkeypatch.setenv("YARIS_LOG_DIR", str(log_dir))
+
+    good = '{"ts": "2026-01-01T00:00:0%d", "level": "ERROR", "logger": "g", "msg": "n%d"}'
+    lines = [
+        (good % (0, 0)),
+        "not json at all",
+        (good % (1, 1)),
+        '{"ts": 5, "level": "ERROR"}',
+        (good % (2, 2)),
+    ]
+    (log_dir / "error.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    app = create_app(db_path=str(tmp_path / "limit.db"), api_key="k", mock_mode=True)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                res = await client.get("/api/logs/errors?limit=3", headers={"X-API-Key": "k"})
+                assert res.status_code == 200
+                msgs = [e["msg"] for e in res.json()]
+                assert msgs == ["n2", "n1", "n0"], f"expected newest-first, got {msgs}"
     finally:
         _detach_file_logging()
 

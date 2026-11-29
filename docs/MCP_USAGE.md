@@ -195,7 +195,7 @@ Sostituisci `yaris-obd-api` con l'utente del servizio systemd (`User=` della uni
 | File | Contenuto |
 | --- | --- |
 | `/opt/yaris-obd-mcp/logs/error.log` | log corrente (max 2 MB) |
-| `error.log.1 … error.log.5` | backup ruotati (totale max 10 MB) |
+| `error.log.1 … error.log.5` | backup ruotati (6 file × 2 MB = max 12 MB totali) |
 
 Directory personalizzabile con `YARIS_LOG_DIR` nel `.env`. Ogni riga è un JSON autonomo:
 
@@ -217,9 +217,11 @@ curl -s -H "X-API-Key: $YARIS_API_KEY" "http://37.27.13.233:8095/api/logs/errors
 ### Verifica rapida
 
 ```bash
-# 1. Genera un errore reale (chiave sbagliata) e controlla che finisca nel file
+# 1. Genera un 5xx non gestito e controlla che finisca nel file.
+#    Una X-API-Key errata NON viene loggata: è una HTTPException 401,
+#    gestita da ExceptionMiddleware prima del handler globale.
 sudo tail -n 5 /opt/yaris-obd-mcp/logs/error.log
 
-# 2. Il test di integrazione copre handler, quoting e rotazione
-uv run pytest -q tests/test_api_storage_ai.py::test_error_log_endpoint
+# 2. I test coprono handler globale, quoting, surrogate, rotazione e limit
+uv run pytest -q tests/test_api_storage_ai.py -k "error_log or unhandled"
 ```
