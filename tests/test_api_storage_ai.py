@@ -302,11 +302,36 @@ async def test_fastapi_endpoints_auth_sync_and_openrouter_mock(tmp_path: Path) -
             assert "129810 km" in captured_requests[0]["messages"][1]["content"]
             assert "B1423" in captured_requests[0]["messages"][1]["content"]
 
+            # 6. Sync a second session and compare with session #1 via compare_session_id
+            sync2 = dict(sync_payload)
+            sync2["timestamp"] = "2026-11-29T10:00:00+00:00"
+            sync2["odometer_km"] = 129950
+            sync2["notes"] = "Dopo cambio olio"
+            sync2_res = await client.post("/api/sessions/sync", json=sync2, headers=headers)
+            assert sync2_res.status_code == 201
+            assert sync2_res.json()["id"] == 2
+
+            cmp_res = await client.post(
+                "/api/ai/analyze",
+                json={
+                    "prompt": "Confronta queste due sessioni",
+                    "session_id": 2,
+                    "compare_session_id": 1,
+                },
+                headers=headers,
+            )
+            assert cmp_res.status_code == 200
+            cmp_msg = captured_requests[1]["messages"][1]["content"]
+            assert "Sessione Principale / Attuale — Sessione #2" in cmp_msg
+            assert "Sessione di Confronto (Storica) — Sessione #1" in cmp_msg
+            assert "129950 km" in cmp_msg
+            assert "129810 km" in cmp_msg
+
     # Verify SQLite ai_analyses table persisted the interaction
     conn = sqlite3.connect(str(db_file))
     rows = conn.execute("SELECT prompt, response, model FROM ai_analyses").fetchall()
     conn.close()
-    assert len(rows) == 1
+    assert len(rows) == 2
     assert rows[0][2] == "anthropic/claude-3.5-haiku"
 
 

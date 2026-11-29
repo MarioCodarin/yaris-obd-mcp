@@ -438,6 +438,22 @@ PID_SPECS: dict[str, PIDSpec] = {
         data_bytes=2,
         decoder=lambda b: ((b[0] * 256) + b[1], None, None),
     ),
+    "012C": PIDSpec(
+        pid="012C",
+        name="Commanded EGR",
+        unit="%",
+        data_bytes=1,
+        decoder=lambda b: (round(b[0] * 100.0 / 255.0, 2), None, None),
+        healthy_range=HealthyRange(min_value=0.0, max_value=100.0, description="0% al minimo, attivo in crociera"),
+    ),
+    "012E": PIDSpec(
+        pid="012E",
+        name="Commanded Evaporative Purge (EVAP)",
+        unit="%",
+        data_bytes=1,
+        decoder=lambda b: (round(b[0] * 100.0 / 255.0, 2), None, None),
+        healthy_range=HealthyRange(min_value=0.0, max_value=100.0, description="0% al minimo, spurgo vapori in marcia"),
+    ),
     "0130": PIDSpec(
         pid="0130",
         name="Warm-ups Since Codes Cleared",

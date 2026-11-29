@@ -358,6 +358,7 @@ class AIAnalyzeRequest(BaseModel):
 
     prompt: str
     session_id: int | None = None
+    compare_session_id: int | None = None
     include_latest_snapshot: bool = True
     telemetry: TelemetrySnapshot | None = None
     dtcs: MultiECUDiagnosticReport | None = None

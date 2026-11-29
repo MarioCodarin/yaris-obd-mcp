@@ -42,13 +42,14 @@ class AIUpstreamError(RuntimeError):
     """Raised when OpenRouter returns a network or HTTP error."""
 
 
-def format_diagnostic_context(
+def _format_single_session_block(
     *,
+    label: str,
     telemetry: TelemetrySnapshot | None = None,
     dtcs: MultiECUDiagnosticReport | None = None,
     session: SessionDetailRecord | None = None,
-) -> str:
-    """Serialize available telemetry, DTCs, and session metadata into a concise context block."""
+) -> list[str]:
+    """Serialize one session or live snapshot into diagnostic lines."""
     sections: list[str] = []
 
     effective_telemetry = telemetry or (session.telemetry_snapshot if session else None)
@@ -57,10 +58,12 @@ def format_diagnostic_context(
     if session is not None:
         km = f"{session.odometer_km} km" if session.odometer_km is not None else "N/D"
         sections.append(
-            f"[Sessione #{session.id} | {session.timestamp} | sorgente={session.source} | km={km}]"
+            f"[{label} — Sessione #{session.id} | {session.timestamp} | sorgente={session.source} | km={km}]"
         )
         if session.notes:
             sections.append(f"Note sessione: {session.notes}")
+    elif label:
+        sections.append(f"[{label}]")
 
     if effective_telemetry is not None and effective_telemetry.readings:
         lines = ["[Telemetria ECM 7E8]"]
@@ -120,6 +123,30 @@ def format_diagnostic_context(
             f"[Freeze Frame ECM] DTC trigger={ff.dtc_code or 'nessuno'}, letture={len(ff.readings)}"
         )
 
+    return sections
+
+
+def format_diagnostic_context(
+    *,
+    telemetry: TelemetrySnapshot | None = None,
+    dtcs: MultiECUDiagnosticReport | None = None,
+    session: SessionDetailRecord | None = None,
+    compare_session: SessionDetailRecord | None = None,
+) -> str:
+    """Serialize available telemetry, DTCs, and optional comparison session into context."""
+    sections = _format_single_session_block(
+        label="Sessione Principale / Attuale" if compare_session is not None else "",
+        telemetry=telemetry,
+        dtcs=dtcs,
+        session=session,
+    )
+    if compare_session is not None:
+        sections.extend(
+            _format_single_session_block(
+                label="Sessione di Confronto (Storica)",
+                session=compare_session,
+            )
+        )
     return "\n\n".join(sections) if sections else "Nessun dato telemetrico o DTC allegato alla richiesta."
 
 
@@ -162,11 +189,17 @@ class OpenRouterAnalyst:
         telemetry: TelemetrySnapshot | None = None,
         dtcs: MultiECUDiagnosticReport | None = None,
         session: SessionDetailRecord | None = None,
+        compare_session: SessionDetailRecord | None = None,
     ) -> tuple[str, str]:
         """Call OpenRouter and return (response_text, used_model)."""
         api_key = self._resolve_api_key()
         used_model = self.model
-        context_block = format_diagnostic_context(telemetry=telemetry, dtcs=dtcs, session=session)
+        context_block = format_diagnostic_context(
+            telemetry=telemetry,
+            dtcs=dtcs,
+            session=session,
+            compare_session=compare_session,
+        )
 
         user_content = (
             f"Domanda utente:\n{prompt.strip()}\n\n"

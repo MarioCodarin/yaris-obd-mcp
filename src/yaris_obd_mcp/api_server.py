@@ -467,6 +467,15 @@ def create_app(
             if session is None:
                 session = await state.storage.get_latest_session(source=None)
 
+        compare_session: SessionDetailRecord | None = None
+        if req.compare_session_id is not None:
+            compare_session = await state.storage.get_session(req.compare_session_id)
+            if compare_session is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Sessione di confronto {req.compare_session_id} non trovata.",
+                )
+
         telemetry = req.telemetry
         dtcs = req.dtcs
         if (
@@ -486,6 +495,7 @@ def create_app(
                 telemetry=telemetry,
                 dtcs=dtcs,
                 session=session,
+                compare_session=compare_session,
             )
         except AIConfigurationError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
