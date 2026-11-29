@@ -302,11 +302,12 @@ class SessionSyncPayload(BaseModel):
     odometer_km: int | None = Field(default=None, ge=0)
     source: Literal["ble", "remote_http", "mock"] = "ble"
     telemetry: TelemetrySnapshot | None = None
-    samples: list[TelemetrySampleInput] = Field(default_factory=list)
+    samples: list[TelemetrySampleInput] = Field(default_factory=list, max_length=5000)
     dtcs: MultiECUDiagnosticReport | None = None
     readiness: ReadinessReport | None = None
     hvac: HVACDiagnosticsReport | None = None
     freeze_frame: FreezeFrameReport | None = None
+    ecu_info: ECUInfo | None = None
     notes: str | None = None
 
 
@@ -335,6 +336,7 @@ class SessionDetailRecord(SessionSummaryRecord):
     readiness_report: ReadinessReport | None = None
     hvac_report: HVACDiagnosticsReport | None = None
     freeze_frame_report: FreezeFrameReport | None = None
+    ecu_info: ECUInfo | None = None
 
 
 class MaintenanceLogRequest(BaseModel):
@@ -356,7 +358,7 @@ class MaintenanceLogResponse(BaseModel):
 class AIAnalyzeRequest(BaseModel):
     """Request for technical analysis via OpenRouter Claude Haiku."""
 
-    prompt: str
+    prompt: str = Field(min_length=1, max_length=4000)
     session_id: int | None = None
     compare_session_id: int | None = None
     include_latest_snapshot: bool = True

@@ -1,6 +1,6 @@
 # Guida all'integrazione e utilizzo dell'app via MCP (`yaris-obd-mcp`)
 
-Questa guida descrive come collegare client MCP (Claude Desktop, Cursor, VS Code / Antigravity, o un'app Python custom) al server **`yaris-obd-mcp`**, il flusso diagnostico consigliato sul veicolo e il riferimento completo dei 10 tool MCP esposti.
+Questa guida descrive come collegare client MCP (Claude Desktop, Cursor, VS Code / Antigravity, o un'app Python custom) al server **`yaris-obd-mcp`**, il flusso diagnostico consigliato sul veicolo e il riferimento completo degli 11 tool MCP esposti.
 
 ---
 
@@ -94,7 +94,7 @@ Quando un utente chiede una diagnosi tramite LLM/app:
    - `scan_all_ecus_dtcs` per ECM (`7E0→7E8`), ABS/VSC (`7B0→7B8`) e Climate/HVAC (`7C4→7CC`).
    - Se emergono codici HVAC (es. `B1423`), chiama `read_hvac_diagnostics` per note tecniche e probing Mode `21`.
 4. **Analisi motore & emissioni:**
-   - `read_live_telemetry(group="all")` per tutti i 18 PID verificati (oppure `engine`, `fuel_trim`, `electrical`, `emissions`).
+   - `read_live_telemetry(group="all")` per tutti i 20 PID verificati (oppure `engine`, `fuel_trim`, `electrical`, `emissions`).
    - `read_readiness_and_mil` per MIL, monitor readiness Euro 5B e contatori guida (`0130`, `0131`, `011F`).
    - `read_ecu_info` per `Calibration ID` (`30DA4100`), `CVN` (`0F0D1224`) e nome ECU (`ECM-EngineControl`).
 5. **Chiusura pulita:** `disconnect_adapter` prima di spegnere il quadro o passare all'app sul telefono.
@@ -122,12 +122,12 @@ Disabilita le notifiche GATT e chiude il `BleakClient`.
 ### Telemetria & Readiness ECM (`7E0 → 7E8`)
 
 #### `read_live_telemetry(group: "all" | "engine" | "fuel_trim" | "electrical" | "emissions" = "all", pids: list[str] | None = None)`
-Legge i 18 PID verificati del 1.0 1KR-FE (o un sottoinsieme validato nel formato `01XX`) e confronta i valori con la baseline sana:
+Legge i 20 PID verificati del 1.0 1KR-FE (o un sottoinsieme validato nel formato `01XX`) e confronta i valori con la baseline sana:
 
 - **`engine`:** `0104` Load, `0105` Coolant, `010B` MAP, `010C` RPM, `010D` Speed, `010E` Timing, `010F` IAT, `0111` Throttle
 - **`fuel_trim`:** `0106` STFT B1, `0107` LTFT B1, `0114` O2 B1S1, `0115` O2 B1S2, `0144` Commanded AFR/Lambda
 - **`electrical`:** `0142` Voltage (`13.7–14.6 V` motore acceso, `12.2–13.0 V` quadro ON), `011F` Runtime, `0130` Warm-ups, `0131` Distance
-- **`emissions`:** `0114`, `0115`, `013C` Catalyst Temp, `0144`, `0130`, `0131`
+- **`emissions`:** `0114`, `0115`, `012C` EGR, `012E` EVAP Purge, `013C` Catalyst Temp, `0144`, `0130`, `0131`
 
 #### `read_readiness_and_mil()`
 Decodifica Mode `0101` (spia MIL, conteggio DTC emissioni, 7 monitor spark-ignition: `Misfire`, `Fuel System`, `Components`, `Catalyst`, `Oxygen Sensor`, `Oxygen Sensor Heater`, `EGR / VVT System`) più `0130`, `0131`, `011F`.
@@ -159,7 +159,10 @@ Consente richieste diagnostiche custom validando rigorosamente gli input:
 - Con `allow_write = False` (default), consente solo:
   - Comandi AT sicuri: `ATI`, `ATRV`, `ATDP`, `ATDPN`, `AT@1`.
   - Servizi OBD/UDS in sola lettura: `01`, `02`, `03`, `07`, `09`, `0A`, `13`, `19`, `21`, `22`.
-  - Servizi di scrittura/cancellazione (`04`, `14`, `10`, `11`, `27`, `2E`, `2F`, `31`, ecc.) sono bloccati.
+  - **Servizi di scrittura/cancellazione** (`04`, `14`, `10`, `11`, `27`, `2E`, `2F`, `31`, ecc.) sono bloccati.
+
+#### `get_latest_synced_session(source: "ble" | "remote_http" | "mock" | "any" = "ble")`
+Legge dal database SQLite locale (`/opt/yaris-obd-mcp/data/yaris_obd.db` o `YARIS_DB_PATH`) l'ultima sessione completa sincronizzata dall'app iOS `YarisOBD`.
 
 ---
 

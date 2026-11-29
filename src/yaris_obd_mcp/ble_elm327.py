@@ -210,7 +210,7 @@ class BleELM327Transport(ELM327Transport):
                     is_probable_obd=_is_probable_obd(name, uuids),
                 )
             )
-        results.sort(key=lambda d: (not d.is_probable_obd, -(d.rssi or -999)))
+        results.sort(key=lambda d: (not d.is_probable_obd, -(d.rssi if d.rssi is not None else -999)))
         return results
 
     async def _find_target_device(

@@ -14,6 +14,7 @@ from typing import Any
 from yaris_obd_mcp.models import (
     AIAnalyzeResponse,
     DTCSnapshotItem,
+    ECUInfo,
     FreezeFrameReport,
     HVACDiagnosticsReport,
     MultiECUDiagnosticReport,
@@ -212,6 +213,7 @@ class YarisStorage:
             "readiness_report": payload.readiness.model_dump() if payload.readiness else None,
             "hvac_report": payload.hvac.model_dump() if payload.hvac else None,
             "freeze_frame_report": payload.freeze_frame.model_dump() if payload.freeze_frame else None,
+            "ecu_info": payload.ecu_info.model_dump() if payload.ecu_info else None,
         }
 
         with self._lock:
@@ -401,31 +403,50 @@ class YarisStorage:
                 if summary.get("freeze_frame_report")
                 else None
             ),
+            ecu_info=(
+                ECUInfo.model_validate(summary["ecu_info"])
+                if summary.get("ecu_info")
+                else None
+            ),
         )
+
+    def get_latest_sync_timestamp_sync(self, *, source: str | None = "ble") -> str | None:
+        """Return timestamp of the newest session matching source without hydrating samples."""
+        with self._lock:
+            conn = self._connect()
+            if source is not None:
+                row = conn.execute(
+                    "SELECT timestamp FROM sessions WHERE source = ? ORDER BY id DESC LIMIT 1",
+                    (source,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT timestamp FROM sessions ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+        return str(row["timestamp"]) if row is not None else None
 
     def get_latest_session_sync(
         self, *, source: str | None = "ble", required_report_key: str | None = None
     ) -> SessionDetailRecord | None:
         """Return the most recent stored session (optionally filtering by source and non-null report)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        if required_report_key is not None:
+            if not required_report_key.replace("_", "").isalnum():
+                raise ValueError(f"Invalid report key: {required_report_key!r}")
+            clauses.append(f"json_extract(summary_json, '$.{required_report_key}') IS NOT NULL")
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT id FROM sessions {where_sql} ORDER BY id DESC LIMIT 1"
         with self._lock:
             conn = self._connect()
-            if source is not None:
-                rows = conn.execute(
-                    "SELECT id, summary_json FROM sessions WHERE source = ? ORDER BY id DESC LIMIT 25",
-                    (source,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id, summary_json FROM sessions ORDER BY id DESC LIMIT 25"
-                ).fetchall()
-
-        for row in rows:
-            if required_report_key is not None:
-                summary = json.loads(row["summary_json"] or "{}")
-                if summary.get(required_report_key) is None:
-                    continue
-            return self.get_session_sync(int(row["id"]))
-        return None
+            row = conn.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return self.get_session_sync(int(row["id"]))
 
     def save_ai_analysis_sync(
         self,
@@ -471,6 +492,9 @@ class YarisStorage:
 
     async def get_session(self, session_id: int) -> SessionDetailRecord | None:
         return await asyncio.to_thread(self.get_session_sync, session_id)
+
+    async def get_latest_sync_timestamp(self, *, source: str | None = "ble") -> str | None:
+        return await asyncio.to_thread(self.get_latest_sync_timestamp_sync, source=source)
 
     async def get_latest_session(
         self, *, source: str | None = "ble", required_report_key: str | None = None

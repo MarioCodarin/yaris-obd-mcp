@@ -249,6 +249,11 @@ async def test_fastapi_endpoints_auth_sync_and_openrouter_mock(tmp_path: Path) -
                         }
                     ],
                 },
+                "ecu_info": {
+                    "calibration_id": "30DA4100",
+                    "cvn": "0F0D1224",
+                    "ecu_name": "ECM-EngineControl",
+                },
                 "notes": "Giro serale post-riscaldamento",
             }
             sync_res = await client.post("/api/sessions/sync", json=sync_payload, headers=headers)
@@ -256,6 +261,10 @@ async def test_fastapi_endpoints_auth_sync_and_openrouter_mock(tmp_path: Path) -
             synced = sync_res.json()
             assert synced["id"] == 1
             assert synced["coolant_temp_c"] == 90.0
+            assert synced["ecu_info"]["calibration_id"] == "30DA4100"
+
+            ecu_cached = (await client.get("/api/obd/ecu-info", headers=headers)).json()
+            assert ecu_cached["calibration_id"] == "30DA4100"
 
             # /health now reflects sync mode
             health_after = (await client.get("/health")).json()

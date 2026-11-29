@@ -186,15 +186,15 @@ def create_app(
     @app.get("/health", response_model=HealthResponse, tags=["System"])
     async def health(state: APIState = Depends(get_state)) -> HealthResponse:
         db_ok = await state.storage.health_check()
-        latest_ble = await state.storage.get_latest_session(source="ble")
+        latest_ble_ts = await state.storage.get_latest_sync_timestamp(source="ble")
         effective_mode: Literal["sync", "mock", "ble"] = (
-            "sync" if latest_ble is not None else state.transport_mode
+            "sync" if latest_ble_ts is not None else state.transport_mode
         )
         return HealthResponse(
             status="ok",
             mode=effective_mode,
             version=__version__,
-            latest_sync_at=latest_ble.timestamp if latest_ble else None,
+            latest_sync_at=latest_ble_ts,
             db_ok=db_ok,
         )
 
@@ -248,13 +248,13 @@ def create_app(
         tags=["OBD"],
     )
     async def obd_status(state: APIState = Depends(get_state)) -> OBDStatusResponse:
-        latest_ble = await state.storage.get_latest_session(source="ble")
-        if not state.transport.is_connected and state.transport_mode == "mock":
-            await state.transport.connect()
+        latest_ble_ts = await state.storage.get_latest_sync_timestamp(source="ble")
+        if state.transport_mode == "mock" and not state.transport.is_connected:
+            await _ensure_transport(state)
         adapter = await state.transport.get_status()
         return OBDStatusResponse(
-            data_source="sync" if latest_ble is not None else state.transport_mode,
-            last_sync_at=latest_ble.timestamp if latest_ble else None,
+            data_source="sync" if latest_ble_ts is not None else state.transport_mode,
+            last_sync_at=latest_ble_ts,
             adapter=adapter,
         )
 

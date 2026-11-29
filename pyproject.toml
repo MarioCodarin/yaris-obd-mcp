@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "yaris-obd-mcp"
 version = "0.1.0"
-description = "Local macOS MCP server for Toyota Yaris XP130 (1KR-FE) via Vgate iCar2 BLE (ELM327)"
+description = "MCP server + HTTP REST API + SQLite sync + OpenRouter AI for Toyota Yaris XP130 (1KR-FE)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,12 +16,6 @@ dependencies = [
     "pydantic>=2.7.0",
     "python-dotenv>=1.0.1",
     "uvicorn[standard]>=0.32.0",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=8.0.0",
-    "pytest-asyncio>=0.24.0",
 ]
 
 [dependency-groups]

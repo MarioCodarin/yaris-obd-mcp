@@ -17,6 +17,8 @@ from typing import Literal
 from dotenv import load_dotenv
 from mcp.server.mcpserver import Context, MCPServer
 
+load_dotenv()
+
 from yaris_obd_mcp.diagnostics import (
     collect_ecu_info,
     collect_hvac_diagnostics,
@@ -277,11 +279,10 @@ def create_server(
     @server.tool()
     async def get_latest_synced_session(
         ctx: Context,
-        source: Literal["ble", "mock", "any"] = "ble",
+        source: Literal["ble", "remote_http", "mock", "any"] = "ble",
     ) -> SessionDetailRecord | dict[str, str | bool]:
         """Legge dal database SQLite l'ultima sessione sincronizzata dall'app iOS YarisOBD."""
         _ = ctx
-        load_dotenv()
         storage = YarisStorage()
         if not storage.db_path.exists():
             return {
@@ -384,7 +385,7 @@ def main() -> None:
     server = create_server(
         mode=mode,
         device_hint=args.device,
-        auto_connect=True if args.mock or args.auto_connect else None,
+        auto_connect=True if args.auto_connect else None,
     )
     server.run(transport="stdio")
 

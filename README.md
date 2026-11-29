@@ -2,7 +2,7 @@
 
 Server **MCP (Model Context Protocol)** locale per macOS basato su `MCPServer` (`mcp[cli]` v2) e `bleak` per collegarsi via Bluetooth Low Energy all'adattatore **Vgate iCar2 BLE** (`IOS-Vlink` / `V-LINK`) e diagnosticare la **Toyota Yaris XP130 (KSP130) 2012, 1.0 1KR-FE 69 CV Euro 5B** (targa `EN921CB`, ECU Bosch `89661-0DF10`).
 
-> Per la guida completa su configurazione client MCP, SDK Python, flussi d'uso e riferimento dei 10 tool, vedi **[docs/MCP_USAGE.md](docs/MCP_USAGE.md)**.
+> Per la guida completa su configurazione client MCP, SDK Python, flussi d'uso e riferimento degli 11 tool, vedi **[docs/MCP_USAGE.md](docs/MCP_USAGE.md)**.
 
 ## Dati tecnici di riferimento (verificati live sulla Yaris)
 
@@ -72,7 +72,7 @@ Per testare senza auto connessa, aggiungi `"--mock"` agli `args`.
 | `scan_ble_adapters` | Scansione CoreBluetooth macOS con evidenza dispositivi Vgate/ELM327 |
 | `connect_adapter` | Connessione BLE con discovery dinamico GATT (`18f0`/`fff0`/`ffe0`) e init `ATSP6` |
 | `disconnect_adapter` | Disconnessione pulita `BleakClient` |
-| `read_live_telemetry` | Lettura dei 18 PID 1KR-FE (o sottogruppi) con check sui range sani |
+| `read_live_telemetry` | Lettura dei 20 PID 1KR-FE (incl. `012C` EGR, `012E` EVAP) con check sui range sani |
 | `read_readiness_and_mil` | Mode `0101` (MIL, DTC emissioni, monitor) + contatori guida |
 | `read_ecu_info` | Mode `09` (`0904` CALID, `0906` CVN, `0902`, `090A`) + ID `7B0`/`7C4` |
 | `scan_all_ecus_dtcs` | Scansione multi-centralina `7E0→7E8`, `7B0→7B8`, `7C4→7CC` (rileva `B1423`) |
@@ -82,7 +82,7 @@ Per testare senza auto connessa, aggiungi `"--mock"` agli `args`.
 
 ## HTTP API (`yaris-obd-api`) + SQLite + OpenRouter Claude Haiku
 
-Il server espone anche un bridge HTTP REST (FastAPI + Uvicorn) con persistenza SQLite e integrazione OpenRouter (`anthropic/claude-3.5-haiku`):
+Il server espone anche un bridge HTTP REST (FastAPI + Uvicorn) con persistenza SQLite e integrazione OpenRouter (`anthropic/claude-haiku-5.5` di default):
 
 - **Avvio locale HTTP:**
   ```bash
@@ -92,21 +92,19 @@ Il server espone anche un bridge HTTP REST (FastAPI + Uvicorn) con persistenza S
   ```
 - **Endpoint principali:**
   - `GET /health` (pubblico)
-  - `GET /api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame}` (protetti da `X-API-Key`)
+  - `GET /api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame,ecu-info}` (protetti da `X-API-Key`)
   - `POST /api/sessions/sync`, `GET /api/sessions`, `GET /api/sessions/{id}`
   - `POST /api/maintenance/log-entry` (genera riga Markdown per `04_Registro_interventi.md`)
-  - `POST /api/ai/analyze` (chiama OpenRouter Claude Haiku con telemetria/DTC e salva in `ai_analyses`)
+  - `POST /api/ai/analyze` (chiama OpenRouter Claude Haiku con telemetria/DTC o confronto `compare_session_id`, salvando in `ai_analyses`)
 
-### Configurazione `OPENROUTER_API_KEY` sul VPS (`37.27.13.233:8095`)
+### Configurazione `OPENROUTER_API_KEY` sul VPS
 
-Per abilitare le analisi AI sul VPS in produzione, imposta la tua chiave OpenRouter in `/opt/yaris-obd-mcp/.env` e riavvia **solo** `yaris-obd-api`:
+Imposta `OPENROUTER_API_KEY` nel file `/opt/yaris-obd-mcp/.env` sul server e riavvia il servizio dedicato `yaris-obd-api`:
 
 ```bash
-ssh root@37.27.13.233 'sed -i "s|^OPENROUTER_API_KEY=.*|OPENROUTER_API_KEY=sk-or-v1-INSERISCI_QUI_LA_TUA_CHIAVE|" /opt/yaris-obd-mcp/.env && systemctl restart yaris-obd-api && systemctl status yaris-obd-api --no-pager'
+systemctl restart yaris-obd-api && systemctl status yaris-obd-api --no-pager
 ```
 
 ### App iOS SwiftUI (`YarisOBD`)
 
-Il client nativo iOS 17+ si trova nella repository dedicata `/Users/mariocodarin/Documents/Yaris/ios-app/YarisOBD` e include in `YarisOBD/Info.plist`:
-- `NSBluetoothAlwaysUsageDescription` per il Vgate iCar2 BLE
-- `NSAppTransportSecurity` → `NSExceptionDomains` → `37.27.13.233` (`NSExceptionAllowsInsecureHTTPLoads = true`) per HTTP diretto verso la porta `8095`.
+Il client nativo iOS 17+ si trova nella repository dedicata `YarisOBD` e comunica via HTTP diretto verso la porta configurata (`8095`) protetto da header `X-API-Key` salvato in Keychain.

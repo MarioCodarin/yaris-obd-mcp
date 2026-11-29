@@ -13,8 +13,11 @@ build/
 .coverage
 htmlcov/
 
-# Environment & macOS metadata
+# Environment, local SQLite & macOS metadata
 .env
 .env.*
 !.env.example
+data/
+*.db*
+*.sqlite*
 .DS_Store
