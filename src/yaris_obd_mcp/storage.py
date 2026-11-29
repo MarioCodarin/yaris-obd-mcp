@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -26,6 +27,8 @@ from yaris_obd_mcp.models import (
     TelemetrySampleRecord,
     TelemetrySnapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def default_db_path() -> Path:
@@ -271,6 +274,7 @@ class YarisStorage:
                 conn.commit()
             except Exception:
                 conn.rollback()
+                logger.exception("DB write failed during save_synced_session_sync")
                 raise
 
         detail = self.get_session_sync(session_id)

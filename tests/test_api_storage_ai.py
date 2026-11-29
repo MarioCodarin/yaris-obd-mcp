@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
 import httpx
 import pytest
+from starlette.requests import Request as StarletteRequest
 
 from yaris_obd_mcp.ai_analyst import OPENROUTER_URL, YARIS_SYSTEM_PROMPT
-from yaris_obd_mcp.api_server import create_app
+from yaris_obd_mcp.api_server import _detach_file_logging, create_app
 from yaris_obd_mcp.diagnostics import collect_freeze_frame
 from yaris_obd_mcp.mock_transport import MockELM327Transport
 from yaris_obd_mcp.models import (
@@ -447,4 +449,89 @@ async def test_collect_freeze_frame_with_active_dtc() -> None:
     by_pid = {r.pid: r for r in ff.readings}
     assert by_pid["0205"].value == 90
     assert by_pid["020C"].value == 859.0
+
+@pytest.mark.asyncio
+async def test_error_log_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WARNING+ records reach the rotating file, survive quoting, and are served newest-first."""
+    log_dir = tmp_path / "logs"
+    monkeypatch.setenv("YARIS_LOG_DIR", str(log_dir))
+
+    app = create_app(db_path=str(tmp_path / "logs.db"), api_key="log-key", mock_mode=True)
+    headers = {"X-API-Key": "log-key"}
+    storage_logger = logging.getLogger("yaris_obd_mcp.storage")
+
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                # 1. No log file yet -> empty list, never a 500
+                empty = await client.get("/api/logs/errors", headers=headers)
+                assert empty.status_code == 200
+                assert empty.json() == []
+
+                # 2. Protected endpoint
+                assert (await client.get("/api/logs/errors")).status_code == 401
+                assert (
+                    await client.get("/api/logs/errors", headers={"X-API-Key": "wrong"})
+                ).status_code == 401
+
+                # 3. A WARNING carrying quotes and a newline stays one valid JSON line
+                storage_logger.warning('DB write failed: "quota" 100%\nsecond row')
+
+                # 4. The unhandled-exception path logs through the same JSON formatter
+                scope = {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/boom",
+                    "raw_path": b"/boom",
+                    "query_string": b"",
+                    "root_path": "",
+                    "headers": [],
+                    "server": ("testserver", 80),
+                    "client": ("127.0.0.1", 12345),
+                }
+                unhandled = app.exception_handlers[Exception]
+                boom = await unhandled(StarletteRequest(scope), RuntimeError('boom "quoted"'))
+                assert boom.status_code == 500
+
+                res = await client.get("/api/logs/errors?limit=50", headers=headers)
+                assert res.status_code == 200
+                entries = res.json()
+                assert len(entries) >= 2
+
+                # newest first: the ERROR from the exception handler leads
+                assert entries[0]["level"] == "ERROR"
+                assert entries[0]["logger"] == "yaris_obd_mcp.api"
+                assert "RuntimeError" in entries[0]["msg"]
+                assert 'boom "quoted"' in entries[0]["msg"]
+
+                storage_entries = [e for e in entries if e["logger"] == "yaris_obd_mcp.storage"]
+                assert storage_entries, "WARNING from the storage logger is missing"
+                warning_entry = storage_entries[0]
+                assert warning_entry["level"] == "WARNING"
+                assert '"quota" 100%' in warning_entry["msg"]
+                assert "\n" in warning_entry["msg"]
+
+                # 5. limit is honoured
+                limited = await client.get("/api/logs/errors?limit=1", headers=headers)
+                assert limited.status_code == 200
+                assert len(limited.json()) == 1
+                assert limited.json()[0]["level"] == "ERROR"
+
+                # 6. Out-of-range limit is rejected by validation
+                assert (await client.get("/api/logs/errors?limit=0", headers=headers)).status_code == 422
+
+                # 7. Rotated backups are read too, oldest file first in the tail
+                rotated = log_dir / "error.log.1"
+                rotated.write_text(
+                    '{"ts":"2026-01-01T00:00:00","level":"ERROR","logger":"yaris_obd_mcp.rotated","msg":"old"}\n',
+                    encoding="utf-8",
+                )
+                rotated_res = await client.get("/api/logs/errors?limit=50", headers=headers)
+                assert rotated_res.status_code == 200
+                assert rotated_res.json()[-1]["logger"] == "yaris_obd_mcp.rotated"
+    finally:
+        _detach_file_logging()
 

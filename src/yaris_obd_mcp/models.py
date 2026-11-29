@@ -395,6 +395,15 @@ class HealthResponse(BaseModel):
     db_ok: bool = True
 
 
+class ErrorLogEntry(BaseModel):
+    """One line from the server rotating error log, returned by GET /api/logs/errors."""
+
+    ts: str
+    level: str
+    logger: str
+    msg: str
+
+
 class OBDStatusResponse(BaseModel):
     """API wrapper around AdapterStatus + sync state."""
 

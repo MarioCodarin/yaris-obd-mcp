@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -40,6 +41,9 @@ class AIConfigurationError(RuntimeError):
 
 class AIUpstreamError(RuntimeError):
     """Raised when OpenRouter returns a network or HTTP error."""
+
+
+logger = logging.getLogger(__name__)
 
 
 def _format_single_session_block(
@@ -226,9 +230,11 @@ class OpenRouterAnalyst:
             try:
                 resp = await client.post(OPENROUTER_URL, json=payload, headers=headers)
             except httpx.HTTPError as exc:
+                logger.error("OpenRouter network error: %s", exc)
                 raise AIUpstreamError(f"Errore di rete verso OpenRouter: {exc}") from exc
 
         if resp.status_code >= 400:
+            logger.error("OpenRouter HTTP %s: %s", resp.status_code, resp.text[:300])
             raise AIUpstreamError(
                 f"OpenRouter ha risposto HTTP {resp.status_code}: {resp.text[:300]}"
             )

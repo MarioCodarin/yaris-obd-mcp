@@ -173,3 +173,53 @@ Legge dal database SQLite locale (`/opt/yaris-obd-mcp/data/yaris_obd.db` o `YARI
   2. Chiudi app OBD o disattiva momentaneamente il Bluetooth sull'iPhone: il BLE accetta **un solo client alla volta** e smette di fare advertising quando è già connesso al telefono.
   3. Controlla i permessi Bluetooth del terminale / client MCP in *Impostazioni di Sistema → Privacy e sicurezza → Bluetooth*.
 - **Differenza tra `ATRV` e `0142`:** è normale che `ATRV` sull'adattatore Vgate legga ~`0.7–0.8 V` in meno rispetto al PID `0142` (`Control Module Voltage`) letto direttamente dalla ECU.
+---
+
+## 6. Log Errori Persistente (App iOS + Server VPS)
+
+Il server scrive un log rotativo JSON-line con **solo `WARNING` / `ERROR` / `CRITICAL`**, e lo espone all'app iOS via `GET /api/logs/errors`. L'app a sua volta scrive il proprio log locale in `Application Support/yaris_error_log.jsonl` (max 500 righe, esportabile dallo Share Sheet).
+
+### Preparazione directory sul VPS
+
+```bash
+sudo mkdir -p /opt/yaris-obd-mcp/logs
+sudo chown yaris-obd-api:yaris-obd-api /opt/yaris-obd-mcp/logs
+sudo chmod 750 /opt/yaris-obd-mcp/logs
+sudo systemctl restart yaris-obd-api
+```
+
+Sostituisci `yaris-obd-api` con l'utente del servizio systemd (`User=` della unit). Se la directory non è scrivibile il server resta comunque operativo: l'handler viene saltato con un `WARNING` su stderr e `/api/logs/errors` risponde `[]`.
+
+### File e rotazione
+
+| File | Contenuto |
+| --- | --- |
+| `/opt/yaris-obd-mcp/logs/error.log` | log corrente (max 2 MB) |
+| `error.log.1 … error.log.5` | backup ruotati (totale max 10 MB) |
+
+Directory personalizzabile con `YARIS_LOG_DIR` nel `.env`. Ogni riga è un JSON autonomo:
+
+```json
+{"ts": "2026-11-29T12:04:11", "level": "ERROR", "logger": "yaris_obd_mcp.api", "msg": "Unhandled RuntimeError on /api/sessions/sync: ..."}
+```
+
+### Endpoint `GET /api/logs/errors`
+
+- Protetto da `X-API-Key` (stessa chiave dell'app).
+- `limit` da `1` a `500`, default `100`.
+- Legge `error.log` **e** i backup `.1 … .5`, restituisce le righe più recenti per prime (`ts`, `level`, `logger`, `msg`).
+- Le righe malformate vengono scartate, mai un `500`.
+
+```bash
+curl -s -H "X-API-Key: $YARIS_API_KEY" "http://37.27.13.233:8095/api/logs/errors?limit=50" | jq
+```
+
+### Verifica rapida
+
+```bash
+# 1. Genera un errore reale (chiave sbagliata) e controlla che finisca nel file
+sudo tail -n 5 /opt/yaris-obd-mcp/logs/error.log
+
+# 2. Il test di integrazione copre handler, quoting e rotazione
+uv run pytest -q tests/test_api_storage_ai.py::test_error_log_endpoint
+```

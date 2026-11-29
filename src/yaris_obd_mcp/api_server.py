@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Literal, TypeVar
 
 import httpx
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 
 from yaris_obd_mcp import __version__
 from yaris_obd_mcp.ai_analyst import AIConfigurationError, AIUpstreamError, OpenRouterAnalyst
@@ -30,6 +34,7 @@ from yaris_obd_mcp.models import (
     AIAnalyzeRequest,
     AIAnalyzeResponse,
     ECUInfo,
+    ErrorLogEntry,
     FreezeFrameReport,
     HealthResponse,
     HVACDiagnosticsReport,
@@ -48,6 +53,104 @@ from yaris_obd_mcp.transport import ELM327Transport, TransportError, create_tran
 
 load_dotenv()
 logger = logging.getLogger("yaris_obd_mcp.api")
+
+# ---------------------------------------------------------------------------
+# Rotating file log — WARNING+ to disk, max 5 × 2 MB = 10 MB
+# ---------------------------------------------------------------------------
+_LOG_FILENAME = "error.log"
+_LOG_BACKUPS = 5
+_LOG_LOGGERS = ("yaris_obd_mcp", "uvicorn.error", "fastapi")
+
+
+def _log_dir() -> Path:
+    """Resolve the log directory from the environment on every call."""
+    return Path(os.getenv("YARIS_LOG_DIR", "/opt/yaris-obd-mcp/logs"))
+
+
+class _JsonLineFormatter(logging.Formatter):
+    """Render one log record as a single valid JSON line.
+
+    The message is JSON-encoded as a string, so quotes, newlines and nested
+    JSON payloads never break the line and never land in a non-string field.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        if record.exc_info:
+            message = message + chr(10) + self.formatException(record.exc_info)
+        return json.dumps(
+            {
+                "ts": datetime.fromtimestamp(record.created).strftime("%Y-%m-%dT%H:%M:%S"),
+                "level": record.levelname,
+                "logger": record.name,
+                "msg": message,
+            },
+            ensure_ascii=False,
+        )
+
+
+def _setup_file_logging() -> None:
+    """Attach the rotating JSON-line handler once per log file, per process."""
+    log_dir = _log_dir()
+    target = (log_dir / _LOG_FILENAME).resolve()
+
+    for name in _LOG_LOGGERS:
+        for existing in logging.getLogger(name).handlers:
+            attached = Path(getattr(existing, "baseFilename", "") or "").resolve()
+            if attached == target:
+                return  # already attached — create_app() may run several times
+
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            target,
+            maxBytes=2 * 1024 * 1024,  # 2 MB per file
+            backupCount=_LOG_BACKUPS,  # error.log + error.log.1 … .5 → 10 MB max
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        # Non-fatal: without a writable dir the API still serves, only /api/logs/errors stays empty
+        logging.getLogger("yaris_obd_mcp.api").warning(
+            "Could not create file log handler in %s: %s", log_dir, exc
+        )
+        return
+
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(_JsonLineFormatter())
+    handler._yaris_rotating = True  # type: ignore[attr-defined]
+    for name in _LOG_LOGGERS:
+        logging.getLogger(name).addHandler(handler)
+
+
+def _detach_file_logging() -> None:
+    """Remove and close every handler this module attached (tests, shutdown)."""
+    for name in _LOG_LOGGERS:
+        lg = logging.getLogger(name)
+        for handler in list(lg.handlers):
+            if isinstance(handler, RotatingFileHandler) and getattr(
+                handler, "_yaris_rotating", False
+            ):
+                lg.removeHandler(handler)
+                handler.close()
+
+
+def _tail_log_lines(limit: int) -> list[str]:
+    """Return the last N non-empty lines across error.log and its rotations."""
+    log_dir = _log_dir()
+    paths = [log_dir / _LOG_FILENAME]
+    paths += [log_dir / (_LOG_FILENAME + "." + str(i)) for i in range(1, _LOG_BACKUPS + 1)]
+
+    lines: list[str] = []
+    for path in paths:  # newest file first → prepend older content in front
+        if not path.exists():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()] + lines
+    return lines[-limit:]
+
 
 _T = TypeVar("_T")
 
@@ -116,6 +219,8 @@ def create_app(
     openrouter_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
+    _setup_file_logging()
+
     resolved_mode: Literal["ble", "mock"] = (
         "mock"
         if (
@@ -163,6 +268,23 @@ def create_app(
         lifespan=lifespan,
     )
 
+    # -------------------------------------------------------------------------
+    # Global exception handler: log every unhandled 5xx to the rotating file
+    # -------------------------------------------------------------------------
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(
+            "Unhandled %s on %s: %s",
+            type(exc).__name__,
+            str(request.url.path),
+            str(exc)[:500],
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Errore interno del server."},
+        )
+
     def get_state() -> APIState:
         return app.state.yaris
 
@@ -197,6 +319,25 @@ def create_app(
             latest_sync_at=latest_ble_ts,
             db_ok=db_ok,
         )
+
+    @app.get(
+        "/api/logs/errors",
+        response_model=list[ErrorLogEntry],
+        dependencies=[Depends(require_api_key)],
+        tags=["System"],
+    )
+    async def get_error_log(
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[ErrorLogEntry]:
+        """Return the last N WARNING/ERROR lines, newest first, across the rotations."""
+        lines = _tail_log_lines(limit)
+        result: list[ErrorLogEntry] = []
+        for line in reversed(lines[-limit:]):
+            try:
+                result.append(ErrorLogEntry.model_validate_json(line))
+            except Exception:
+                pass  # skip malformed lines
+        return result
 
     async def _ensure_transport(state: APIState) -> None:
         if not state.transport.is_connected:
