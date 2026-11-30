@@ -33,6 +33,8 @@ from yaris_obd_mcp.diagnostics import (
 from yaris_obd_mcp.models import (
     AIAnalyzeRequest,
     AIAnalyzeResponse,
+    AIExplainTermRequest,
+    DTCHistoryItem,
     ECUInfo,
     ErrorLogEntry,
     FreezeFrameReport,
@@ -44,10 +46,14 @@ from yaris_obd_mcp.models import (
     OBDStatusResponse,
     ReadinessReport,
     SessionDetailRecord,
+    SessionReviewRequest,
+    SessionReviewResponse,
     SessionSummaryRecord,
     SessionSyncPayload,
     TelemetrySnapshot,
+    TrendResponse,
 )
+from yaris_obd_mcp.rate_limit import AIRateLimiter
 from yaris_obd_mcp.storage import YarisStorage, utc_now_iso
 from yaris_obd_mcp.transport import ELM327Transport, TransportError, create_transport
 
@@ -179,6 +185,7 @@ class APIState:
     analyst: OpenRouterAnalyst
     transport_mode: Literal["ble", "mock"]
     api_key: str
+    ai_limiter: AIRateLimiter
 
 
 def _resolve_api_key(explicit_key: str | None) -> str:
@@ -187,6 +194,25 @@ def _resolve_api_key(explicit_key: str | None) -> str:
     if not key or key.startswith("REPLACE_WITH"):
         return ""
     return key
+
+
+_LOOPBACK_PEERS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort client IP for rate limiting.
+
+    uvicorn already rewrites `request.client` from X-Forwarded-For when the peer is
+    127.0.0.1 (Caddy). If the peer is still loopback and the header is present, use
+    its rightmost entry, the one appended by our own trusted reverse proxy.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if peer in _LOOPBACK_PEERS:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return peer
 
 
 def _sanitize_markdown_cell(text: str) -> str:
@@ -234,6 +260,9 @@ def create_app(
     openrouter_api_key: str | None = None,
     openrouter_model: str | None = None,
     openrouter_transport: httpx.AsyncBaseTransport | None = None,
+    openrouter_retry_backoff: float | None = None,
+    ai_rate_per_hour: int | None = None,
+    ai_daily_cap: int | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
     _setup_file_logging()
@@ -244,7 +273,7 @@ def create_app(
             mock_mode is True
             or (
                 mock_mode is None
-                and os.getenv("YARIS_OBD_MOCK", "1").lower() in ("1", "true", "yes")
+                and os.getenv("YARIS_OBD_MOCK", "0").lower() in ("1", "true", "yes")
             )
         )
         else "ble"
@@ -264,6 +293,7 @@ def create_app(
             api_key=openrouter_api_key,
             model=openrouter_model,
             transport=openrouter_transport,
+            retry_backoff=openrouter_retry_backoff if openrouter_retry_backoff is not None else 1.0,
         )
         app.state.yaris = APIState(
             storage=storage,
@@ -271,6 +301,7 @@ def create_app(
             analyst=analyst,
             transport_mode=resolved_mode,
             api_key=resolved_api_key,
+            ai_limiter=AIRateLimiter(per_hour=ai_rate_per_hour, daily_cap=ai_daily_cap),
         )
         try:
             yield
@@ -320,6 +351,22 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="X-API-Key mancante o non valida.",
+            )
+
+    async def ai_guard(request: Request, state: APIState = Depends(get_state)) -> None:
+        """Per-IP hourly limit + global daily cap for /api/ai/* (runs after authentication)."""
+        decision = state.ai_limiter.check(_client_ip(request))
+        if not decision.allowed:
+            logger.warning(
+                "AI rate limit hit on %s from %s: %s",
+                request.url.path,
+                _client_ip(request),
+                decision.reason,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=decision.reason,
+                headers={"Retry-After": str(decision.retry_after)},
             )
 
     @app.get("/health", response_model=HealthResponse, tags=["System"])
@@ -386,12 +433,10 @@ def create_app(
                     return cached
 
         if source == "mock" and state.transport_mode != "mock":
-            temp_mock = create_transport(mode="mock")
-            await temp_mock.connect()
-            try:
-                return await collector(temp_mock)
-            finally:
-                await temp_mock.disconnect()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Modalità mock disabilitata in produzione.",
+            )
 
         await _ensure_transport(state)
         try:
@@ -604,10 +649,34 @@ def create_app(
             markdown_row=row,
         )
 
+    async def _record_ai_failure(
+        state: APIState,
+        *,
+        prompt: str,
+        error: str,
+        kind: str,
+        session_id: int | None,
+        client_session_uuid: str | None = None,
+    ) -> None:
+        """Persist a failed AI attempt so it is visible in ai_analyses; never raises."""
+        try:
+            await state.storage.save_ai_analysis(
+                prompt=prompt,
+                response="",
+                model=state.analyst.model,
+                session_id=session_id,
+                kind=kind,
+                status="error",
+                error=error,
+                client_session_uuid=client_session_uuid,
+            )
+        except Exception:
+            logger.exception("Could not persist failed AI attempt")
+
     @app.post(
         "/api/ai/analyze",
         response_model=AIAnalyzeResponse,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_api_key), Depends(ai_guard)],
         tags=["AI"],
     )
     async def ai_analyze(
@@ -654,12 +723,23 @@ def create_app(
                 prompt=req.prompt,
                 telemetry=telemetry,
                 dtcs=dtcs,
+                readiness=req.readiness,
+                freeze_frame=req.freeze_frame,
+                hvac=req.hvac,
                 session=session,
                 compare_session=compare_session,
             )
         except AIConfigurationError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
         except AIUpstreamError as exc:
+            logger.warning("AI analyze failed (502): %s", str(exc)[:500])
+            await _record_ai_failure(
+                state,
+                prompt=req.prompt,
+                error=str(exc),
+                kind="analyze",
+                session_id=session.id if session else None,
+            )
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
         return await state.storage.save_ai_analysis(
@@ -667,7 +747,121 @@ def create_app(
             response=answer,
             model=used_model,
             session_id=session.id if session else None,
+            kind="analyze",
         )
+
+    @app.post(
+        "/api/ai/explain-term",
+        response_model=AIAnalyzeResponse,
+        dependencies=[Depends(require_api_key), Depends(ai_guard)],
+        tags=["AI"],
+    )
+    async def ai_explain_term(
+        req: AIExplainTermRequest,
+        state: APIState = Depends(get_state),
+    ) -> AIAnalyzeResponse:
+        try:
+            answer, used_model, prompt = await state.analyst.explain_term(
+                term=req.term,
+                context=req.context,
+                telemetry=req.telemetry,
+                dtcs=req.dtcs,
+                readiness=req.readiness,
+                freeze_frame=req.freeze_frame,
+                hvac=req.hvac,
+            )
+        except AIConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except AIUpstreamError as exc:
+            logger.warning("AI explain-term failed (502): %s", str(exc)[:500])
+            await _record_ai_failure(
+                state,
+                prompt=req.term,
+                error=str(exc),
+                kind="explain_term",
+                session_id=None,
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+        return await state.storage.save_ai_analysis(
+            prompt=prompt,
+            response=answer,
+            model=used_model,
+            session_id=None,
+            kind="explain_term",
+        )
+
+    @app.post(
+        "/api/ai/session-review",
+        response_model=SessionReviewResponse,
+        dependencies=[Depends(require_api_key), Depends(ai_guard)],
+        tags=["AI"],
+    )
+    async def ai_session_review(
+        req: SessionReviewRequest,
+        state: APIState = Depends(get_state),
+    ) -> SessionReviewResponse:
+        if req.session_id is not None and await state.storage.get_session(req.session_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Sessione {req.session_id} non trovata.",
+            )
+
+        try:
+            review, used_model, prompt = await state.analyst.review_session(
+                summary=req.summary, language=req.language
+            )
+        except AIConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except AIUpstreamError as exc:
+            logger.warning("AI session-review failed (502): %s", str(exc)[:500])
+            await _record_ai_failure(
+                state,
+                prompt=json.dumps(req.summary, ensure_ascii=False),
+                error=str(exc),
+                kind="session_review",
+                session_id=req.session_id,
+                client_session_uuid=req.client_session_uuid,
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+        saved = await state.storage.save_ai_analysis(
+            prompt=prompt,
+            response=json.dumps(review, ensure_ascii=False),
+            model=used_model,
+            session_id=req.session_id,
+            kind="session_review",
+            client_session_uuid=req.client_session_uuid,
+        )
+        return SessionReviewResponse(model=used_model, analysis_id=saved.analysis_id, **review)
+
+    @app.get(
+        "/api/trends",
+        response_model=TrendResponse,
+        dependencies=[Depends(require_api_key)],
+        tags=["Trends"],
+    )
+    async def get_trends(
+        metric: Literal["ltft", "stft", "voltage", "coolant"] = Query(...),
+        days: int = Query(default=30, ge=1, le=365),
+        source: str | None = Query(default=None, max_length=32),
+        state: APIState = Depends(get_state),
+    ) -> TrendResponse:
+        """Per-session average of a metric over the last N days, oldest first."""
+        return TrendResponse.model_validate(await state.storage.get_trend(metric, days, source=source))
+
+    @app.get(
+        "/api/dtc-history",
+        response_model=list[DTCHistoryItem],
+        dependencies=[Depends(require_api_key)],
+        tags=["Trends"],
+    )
+    async def get_dtc_history(
+        limit: int = Query(default=200, ge=1, le=1000),
+        state: APIState = Depends(get_state),
+    ) -> list[DTCHistoryItem]:
+        """Per DTC code: first_seen, last_seen and number of distinct sessions."""
+        return [DTCHistoryItem.model_validate(r) for r in await state.storage.get_dtc_history(limit)]
 
     return app
 

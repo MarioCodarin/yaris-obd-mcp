@@ -2,7 +2,7 @@
 
 Server **MCP (Model Context Protocol)** locale per macOS basato su `MCPServer` (`mcp[cli]` v2) e `bleak` per collegarsi via Bluetooth Low Energy all'adattatore **Vgate iCar2 BLE** (`IOS-Vlink` / `V-LINK`) e diagnosticare la **Toyota Yaris XP130 (KSP130) 2012, 1.0 1KR-FE 69 CV Euro 5B** (targa `EN921CB`, ECU Bosch `89661-0DF10`).
 
-> Per la guida completa su configurazione client MCP, SDK Python, flussi d'uso e riferimento degli 11 tool, vedi **[docs/MCP_USAGE.md](docs/MCP_USAGE.md)**.
+> Per la guida completa su configurazione client MCP, SDK Python, flussi d'uso e riferimento degli 11 tool MCP e degli endpoint HTTP, vedi **[docs/MCP_USAGE.md](docs/MCP_USAGE.md)**.
 
 ## Dati tecnici di riferimento (verificati live sulla Yaris)
 
@@ -90,16 +90,29 @@ Il server espone anche un bridge HTTP REST (FastAPI + Uvicorn) con persistenza S
   # imposta YARIS_API_KEY e OPENROUTER_API_KEY in .env
   uv run yaris-obd-api
   ```
-- **Endpoint principali:**
+- **Endpoint** (tutti protetti da `X-API-Key` tranne `/health`):
   - `GET /health` (pubblico)
-  - `GET /api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame,ecu-info}` (protetti da `X-API-Key`)
+  - `GET /api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame,ecu-info}`
   - `POST /api/sessions/sync`, `GET /api/sessions`, `GET /api/sessions/{id}`
   - `POST /api/maintenance/log-entry` (genera riga Markdown per `04_Registro_interventi.md`)
-  - `POST /api/ai/analyze` (chiama OpenRouter Claude Haiku con telemetria/DTC o confronto `compare_session_id`, salvando in `ai_analyses`)
+  - `POST /api/ai/analyze` (chiama OpenRouter Claude Haiku con telemetria/DTC o confronto `compare_session_id`; testo in italiano semplice, mai domande, ultima riga `Cosa fare adesso:`)
+  - `POST /api/ai/session-review` (revisione di fine sessione in JSON rigoroso: `health` = salute auto, `coaching` = stile di guida, `summary`)
+  - `GET /api/trends?metric=ltft|stft|voltage|coolant&days=30` (media per sessione nel tempo)
+  - `GET /api/dtc-history` (per codice: `first_seen`, `last_seen`, `sessions_count`)
+  - `GET /api/logs/errors` (ultime righe WARNING/ERROR del log rotativo)
+- **Guard rail su `/api/ai/*`:** limite per IP (default 20/ora, `YARIS_AI_RATE_PER_HOUR`) e tetto globale giornaliero UTC (default 300, `YARIS_AI_DAILY_CAP`); oltre soglia risposta `429` con header `Retry-After`.
+- **Tracciabilità AI:** ogni chiamata AI, anche fallita, è salvata in `ai_analyses` (`kind` = `analyze`/`session_review`, `status` = `ok`/`error`, `error`). Ogni anomalia di OpenRouter (non-200, contenuto vuoto, JSON non valido) produce un `WARNING` in `error.log` con status, body troncato a 500 caratteri, modello e `finish_reason`.
+- **Variabili AI:** `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `OPENROUTER_MAX_TOKENS` (default 1500; se la risposta è tagliata e vuota il server riprova una volta con il doppio, max 3000).
+
+Contratto completo degli endpoint HTTP e dei guard rail: **[docs/MCP_USAGE.md, sezione 7](docs/MCP_USAGE.md)**.
+
+### Deploy in produzione
+
+Reverse proxy Caddy con TLS automatico (`https://37-27-13-233.sslip.io` → `127.0.0.1:8095`), servizio systemd con utente non-root `yarisobd`, firewall `ufw` e backup SQLite notturno: segui i passi ordinati in **[deploy/README-deploy.md](deploy/README-deploy.md)** (file: `deploy/Caddyfile.example`, `deploy/yaris-obd-api.service`, `deploy/backup.sh`). In produzione imposta `YARIS_HOST=127.0.0.1` e `YARIS_OBD_MOCK=0`.
 
 ### Configurazione `OPENROUTER_API_KEY` sul VPS
 
-Imposta `OPENROUTER_API_KEY` nel file `/opt/yaris-obd-mcp/.env` sul server e riavvia il servizio dedicato `yaris-obd-api`:
+Imposta `OPENROUTER_API_KEY` nel file `/opt/yaris-obd-mcp/.env` (proprietario `root:yarisobd`, modo `640`) e riavvia il servizio dedicato `yaris-obd-api`, che gira come utente `yarisobd`:
 
 ```bash
 systemctl restart yaris-obd-api && systemctl status yaris-obd-api --no-pager
@@ -107,4 +120,4 @@ systemctl restart yaris-obd-api && systemctl status yaris-obd-api --no-pager
 
 ### App iOS SwiftUI (`YarisOBD`)
 
-Il client nativo iOS 17+ si trova nella repository dedicata `YarisOBD` e comunica via HTTP diretto verso la porta configurata (`8095`) protetto da header `X-API-Key` salvato in Keychain.
+Il client nativo iOS 17+ si trova nella repository dedicata `YarisOBD` e comunica via HTTPS verso `https://37-27-13-233.sslip.io` (Caddy → `127.0.0.1:8095`), protetto da header `X-API-Key` salvato in Keychain. La porta `8095` non è più esposta pubblicamente.

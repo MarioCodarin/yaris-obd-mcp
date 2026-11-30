@@ -1,0 +1,50 @@
+# /etc/systemd/system/yaris-obd-api.service
+[Unit]
+Description=YarisOBD HTTP API (FastAPI + SQLite + OpenRouter gateway)
+Documentation=file:///opt/yaris-obd-mcp/deploy/README-deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=yarisobd
+Group=yarisobd
+WorkingDirectory=/opt/yaris-obd-mcp
+EnvironmentFile=/opt/yaris-obd-mcp/.env
+# Force loopback binding regardless of what .env says; Caddy terminates TLS in front.
+Environment=YARIS_HOST=127.0.0.1
+Environment=YARIS_PORT=8095
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/yaris-obd-mcp/.venv/bin/yaris-obd-api
+Restart=on-failure
+RestartSec=3
+
+# --- Hardening ---------------------------------------------------------------
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+# Only these paths are writable (SQLite DB + WAL files, rotating error.log).
+ReadWritePaths=/opt/yaris-obd-mcp/data /opt/yaris-obd-mcp/logs
+
+[Install]
+WantedBy=multi-user.target

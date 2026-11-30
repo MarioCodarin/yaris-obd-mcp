@@ -1,6 +1,6 @@
 # Guida all'integrazione e utilizzo dell'app via MCP (`yaris-obd-mcp`)
 
-Questa guida descrive come collegare client MCP (Claude Desktop, Cursor, VS Code / Antigravity, o un'app Python custom) al server **`yaris-obd-mcp`**, il flusso diagnostico consigliato sul veicolo e il riferimento completo degli 11 tool MCP esposti.
+Questa guida descrive come collegare client MCP (Claude Desktop, Cursor, VS Code / Antigravity, o un'app Python custom) al server **`yaris-obd-mcp`**, il flusso diagnostico consigliato sul veicolo e il riferimento completo degli 11 tool MCP esposti. Il server HTTP REST (`yaris-obd-api`) usato dall'app iOS è descritto alla sezione 7.
 
 ---
 
@@ -183,12 +183,12 @@ Il server scrive un log rotativo JSON-line con **solo `WARNING` / `ERROR` / `CRI
 
 ```bash
 sudo mkdir -p /opt/yaris-obd-mcp/logs
-sudo chown yaris-obd-api:yaris-obd-api /opt/yaris-obd-mcp/logs
+sudo chown yarisobd:yarisobd /opt/yaris-obd-mcp/logs
 sudo chmod 750 /opt/yaris-obd-mcp/logs
 sudo systemctl restart yaris-obd-api
 ```
 
-Sostituisci `yaris-obd-api` con l'utente del servizio systemd (`User=` della unit). Se la directory non è scrivibile il server resta comunque operativo: l'handler viene saltato con un `WARNING` su stderr e `/api/logs/errors` risponde `[]`.
+Il servizio systemd `yaris-obd-api` gira come utente non-root `yarisobd` (vedi `deploy/yaris-obd-api.service` e `deploy/README-deploy.md`); l'hardening systemd rende scrivibili solo `data/` e `logs/`. Se la directory non è scrivibile il server resta comunque operativo: l'handler viene saltato con un `WARNING` su stderr e `/api/logs/errors` risponde `[]`.
 
 ### File e rotazione
 
@@ -211,7 +211,7 @@ Directory personalizzabile con `YARIS_LOG_DIR` nel `.env`. Ogni riga è un JSON 
 - Le righe malformate vengono scartate, mai un `500`.
 
 ```bash
-curl -s -H "X-API-Key: $YARIS_API_KEY" "http://37.27.13.233:8095/api/logs/errors?limit=50" | jq
+curl -s -H "X-API-Key: $YARIS_API_KEY" "https://37-27-13-233.sslip.io/api/logs/errors?limit=50" | jq
 ```
 
 ### Verifica rapida
@@ -224,4 +224,112 @@ sudo tail -n 5 /opt/yaris-obd-mcp/logs/error.log
 
 # 2. I test coprono handler globale, quoting, surrogate, rotazione e limit
 uv run pytest -q tests/test_api_storage_ai.py -k "error_log or unhandled"
+```
+
+---
+
+## 7. HTTP REST API (`yaris-obd-api`) usata dall'app iOS
+
+Base URL di produzione: `https://37-27-13-233.sslip.io` (Caddy con TLS automatico davanti a `127.0.0.1:8095`). Tutte le rotte tranne `GET /health` richiedono l'header `X-API-Key` (`401` se manca o è errato, `503` se la chiave non è configurata sul server).
+
+### Rotte disponibili
+
+| Metodo | Rotta | Descrizione |
+| --- | --- | --- |
+| GET | `/health` | Stato servizio (pubblico) |
+| GET | `/api/obd/{status,telemetry,dtcs,readiness,hvac,freeze-frame,ecu-info}` | Ultimo dato reale sincronizzato (o simulato se `YARIS_OBD_MOCK=1`) |
+| POST | `/api/sessions/sync` | Salva una sessione con campioni e DTC |
+| GET | `/api/sessions`, `/api/sessions/{id}` | Elenco e dettaglio sessioni |
+| POST | `/api/maintenance/log-entry` | Riga Markdown per il registro interventi |
+| POST | `/api/ai/analyze` | Analisi testuale (italiano semplice) |
+| POST | `/api/ai/session-review` | Revisione di fine sessione, JSON rigoroso |
+| GET | `/api/trends` | Andamento per sessione di `ltft`/`stft`/`voltage`/`coolant` |
+| GET | `/api/dtc-history` | Storico per codice DTC |
+| GET | `/api/logs/errors` | Log errori del server |
+
+### Regole del modello AI (valide per `analyze` e `session-review`)
+
+L'LLM **non fa mai domande** e non chiede altre informazioni: spiega soltanto dati e termini, in italiano semplice, espande ogni sigla alla prima occorrenza, usa paragrafi brevi, non inventa valori e, se un dato manca, lo dichiara con una frase affermativa. Il server rimuove comunque le frasi interrogative residue. `analyze` termina sempre con una riga `Cosa fare adesso: ...`.
+
+### `POST /api/ai/session-review`
+
+Request (solo `summary` è obbligatorio; `summary` è un oggetto libero non vuoto, max 20.000 caratteri JSON):
+
+```json
+{
+  "session_id": 12,
+  "client_session_uuid": "7F3C...",
+  "summary": {
+    "duration_min": 34, "distance_km": 21.4, "avg_speed_kmh": 38, "score": 82,
+    "cold_stress_count": 1, "lugging_count": 3, "optimal_band_percent": 61,
+    "max_coolant_c": 91, "min_voltage_v": 13.1, "avg_stft": 1.2, "avg_ltft": -0.8,
+    "dtcs": ["B1423"], "highlights": ["3 episodi sotto 1750 giri"], "odometer_km": 130012
+  },
+  "language": "it"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "health": {
+    "headline": "...", "status": "ok | attention | urgent",
+    "findings": [{"title": "...", "detail": "...", "action": "..."}]
+  },
+  "coaching": {
+    "headline": "...", "score_comment": "...",
+    "points": [{"title": "...", "detail": "..."}]
+  },
+  "summary": "...",
+  "model": "anthropic/claude-haiku-5.5",
+  "analysis_id": 57
+}
+```
+
+- Salute dell'auto (`health`) e stile di guida (`coaching`) sono tenuti separati; massimo 4 `findings` e 4 `points`.
+- L'LLM usa solo i numeri presenti in `summary`. Criteri 1KR-FE: lugging sotto ~1750 giri con carico alto, motore freddo max 3000 giri finché il liquido non arriva a 85 °C, ricarica intelligente 12,8–14,4 V considerata normale.
+- Il server chiede JSON (`response_format: json_object`), toglie code fence e testo extra, e se il JSON non è utilizzabile ritenta una volta; poi risponde `502` e registra il corpo ricevuto nel log errori.
+- Il risultato è salvato in `ai_analyses` con `kind='session_review'`, `session_id` e `client_session_uuid` se forniti. `session_id` inesistente → `404`. Body non valido (summary vuoto/troppo grande) → `422`.
+
+### `POST /api/ai/analyze`
+
+Invariato nel contratto (`prompt`, `session_id`, `compare_session_id`, `include_latest_snapshot`, `telemetry`, `dtcs` → `analysis_id`, `session_id`, `timestamp`, `model`, `prompt`, `response`). Il tetto `max_tokens` di default è ora 1500.
+
+### Robustezza della chiamata a OpenRouter
+
+- Testo estratto da `message.content` (stringa o lista di parti); se vuoto, dai campi `reasoning` / `reasoning_content` / `reasoning_details`.
+- `finish_reason == "length"` con contenuto vuoto: un solo retry con `max_tokens` raddoppiato (max 3000).
+- `429`, `5xx`, timeout ed errori di rete: un solo retry dopo un breve backoff (rispetta `Retry-After`, max 5 s).
+- Ogni non-200, contenuto vuoto o JSON non valido scrive un `WARNING` in `error.log` con status, body troncato a 500 caratteri, modello e `finish_reason` (visibile con `GET /api/logs/errors`).
+- I tentativi falliti sono salvati in `ai_analyses` con `status='error'` e il testo dell'errore; i riusciti con `status='ok'`:
+
+```bash
+sqlite3 /opt/yaris-obd-mcp/data/yaris_obd.db \
+  "SELECT id, kind, status, model, substr(error,1,80) FROM ai_analyses ORDER BY id DESC LIMIT 10;"
+```
+
+### Guard rail su `/api/ai/*`
+
+- Limite per IP: `YARIS_AI_RATE_PER_HOUR` (default `20`, finestra scorrevole di 1 ora), condiviso tra `analyze` e `session-review`.
+- Tetto globale: `YARIS_AI_DAILY_CAP` (default `300` chiamate per giorno UTC).
+- Oltre soglia: `429` con header `Retry-After` (secondi) e `detail` in italiano. Le richieste non autenticate non consumano quota. I contatori sono in memoria e si azzerano al riavvio.
+- Dietro Caddy l'IP reale arriva da `X-Forwarded-For` (uvicorn si fida di `127.0.0.1`).
+
+### `GET /api/trends`
+
+Parametri: `metric` (obbligatorio: `ltft`, `stft`, `voltage`, `coolant`), `days` (1-365, default 30), `source` (opzionale, es. `ble` per escludere sessioni `mock`). Per ogni sessione nella finestra restituisce la media dei campioni salvati; se una sessione non ha campioni usa il valore nel `summary_json` (`ltft`, `voltage_v`, `coolant_temp_c`); le sessioni senza valore sono saltate. Ordine: dalla più vecchia.
+
+```json
+{"metric": "ltft", "unit": "%", "days": 30, "count": 2, "min": -0.8, "max": 3.0, "avg": 1.1,
+ "points": [{"session_id": 3, "timestamp": "2026-11-10T09:00:00+00:00", "source": "ble", "value": 3.0, "sample_count": 12}]}
+```
+
+### `GET /api/dtc-history`
+
+Parametro `limit` (1-1000, default 200). Un elemento per codice, dal più recente visto:
+
+```json
+[{"code": "B1423", "first_seen": "2026-11-01T08:00:00+00:00", "last_seen": "2026-11-28T19:30:00+00:00",
+  "sessions_count": 5, "ecus": ["Climate / Heater (HVAC)"], "description": "Open in Pressure Sensor Circuit ..."}]
 ```

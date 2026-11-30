@@ -139,7 +139,7 @@ async def test_fastapi_endpoints_auth_sync_and_openrouter_mock(tmp_path: Path) -
     def mock_openrouter_handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == OPENROUTER_URL
         assert request.headers["Authorization"] == "Bearer test-or-key"
-        assert request.headers["HTTP-Referer"] == "http://37.27.13.233"
+        assert request.headers["HTTP-Referer"] == "https://yaris.37-27-13-233.sslip.io"
         assert request.headers["X-Title"] == "YarisOBD"
         body = json.loads(request.content.decode("utf-8"))
         captured_requests.append(body)

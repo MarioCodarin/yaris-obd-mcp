@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -298,6 +300,7 @@ class DTCSnapshotItem(BaseModel):
 class SessionSyncPayload(BaseModel):
     """Payload sent by YarisOBD iOS app (POST /api/sessions/sync)."""
 
+    client_session_uuid: str | None = Field(default=None, max_length=64)
     timestamp: str | None = None
     odometer_km: int | None = Field(default=None, ge=0)
     source: Literal["ble", "remote_http", "mock"] = "ble"
@@ -315,6 +318,7 @@ class SessionSummaryRecord(BaseModel):
     """Summary metadata for a stored diagnostic session."""
 
     id: int
+    client_session_uuid: str | None = None
     timestamp: str
     odometer_km: int | None = None
     source: Literal["ble", "remote_http", "mock"]
@@ -364,6 +368,9 @@ class AIAnalyzeRequest(BaseModel):
     include_latest_snapshot: bool = True
     telemetry: TelemetrySnapshot | None = None
     dtcs: MultiECUDiagnosticReport | None = None
+    readiness: ReadinessReport | None = None
+    freeze_frame: FreezeFrameReport | None = None
+    hvac: HVACDiagnosticsReport | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -371,6 +378,26 @@ class AIAnalyzeRequest(BaseModel):
         stripped = value.strip()
         if not stripped:
             raise ValueError("Il prompt AI non può essere vuoto.")
+        return stripped
+
+
+class AIExplainTermRequest(BaseModel):
+    """Request for plain-Italian explanation of an OBD/automotive term with optional car context."""
+
+    term: str = Field(min_length=1, max_length=300)
+    context: str | None = Field(default=None, max_length=1000)
+    telemetry: TelemetrySnapshot | None = None
+    dtcs: MultiECUDiagnosticReport | None = None
+    readiness: ReadinessReport | None = None
+    freeze_frame: FreezeFrameReport | None = None
+    hvac: HVACDiagnosticsReport | None = None
+
+    @field_validator("term")
+    @classmethod
+    def _term_must_not_be_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Il termine da spiegare non può essere vuoto.")
         return stripped
 
 
@@ -383,6 +410,92 @@ class AIAnalyzeResponse(BaseModel):
     model: str
     prompt: str
     response: str
+
+
+MAX_REVIEW_SUMMARY_CHARS = 20_000
+
+
+class SessionReviewRequest(BaseModel):
+    """Request for the post-session review (car health + driving coach)."""
+
+    session_id: int | None = None
+    client_session_uuid: str | None = Field(default=None, max_length=64)
+    summary: dict[str, Any]
+    language: str = Field(default="it", max_length=8)
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_must_be_usable(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not value:
+            raise ValueError("summary non può essere vuoto.")
+        try:
+            size = len(json.dumps(value, ensure_ascii=False))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("summary deve essere serializzabile in JSON.") from exc
+        if size > MAX_REVIEW_SUMMARY_CHARS:
+            raise ValueError(f"summary troppo grande (max {MAX_REVIEW_SUMMARY_CHARS} caratteri JSON).")
+        return value
+
+
+class SessionReviewFinding(BaseModel):
+    title: str
+    detail: str
+    action: str
+
+
+class SessionReviewHealth(BaseModel):
+    headline: str
+    status: Literal["ok", "attention", "urgent"]
+    findings: list[SessionReviewFinding] = Field(default_factory=list, max_length=4)
+
+
+class SessionReviewPoint(BaseModel):
+    title: str
+    detail: str
+
+
+class SessionReviewCoaching(BaseModel):
+    headline: str
+    score_comment: str
+    points: list[SessionReviewPoint] = Field(default_factory=list, max_length=4)
+
+
+class SessionReviewResponse(BaseModel):
+    """Strict contract returned by POST /api/ai/session-review."""
+
+    health: SessionReviewHealth
+    coaching: SessionReviewCoaching
+    summary: str
+    model: str
+    analysis_id: int
+
+
+class TrendPoint(BaseModel):
+    session_id: int
+    timestamp: str
+    source: str
+    value: float
+    sample_count: int
+
+
+class TrendResponse(BaseModel):
+    metric: Literal["ltft", "stft", "voltage", "coolant"]
+    unit: str
+    days: int
+    count: int
+    min: float | None = None
+    max: float | None = None
+    avg: float | None = None
+    points: list[TrendPoint]
+
+
+class DTCHistoryItem(BaseModel):
+    code: str
+    first_seen: str
+    last_seen: str
+    sessions_count: int
+    ecus: list[str]
+    description: str | None = None
 
 
 class HealthResponse(BaseModel):

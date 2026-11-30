@@ -1,0 +1,36 @@
+# /etc/caddy/Caddyfile
+# Reverse proxy with automatic TLS (Let's Encrypt via HTTP-01 on port 80/443).
+# sslip.io resolves 37-27-13-233.sslip.io -> 37.27.13.233, so no DNS setup is needed.
+# Ports 80 and 443 must be reachable from the Internet for certificate issuance.
+
+37-27-13-233.sslip.io {
+	encode zstd gzip
+
+	# The API listens on loopback only (YARIS_HOST=127.0.0.1); Caddy is the only public entry point.
+	reverse_proxy 127.0.0.1:8095 {
+		# Caddy sets X-Forwarded-For to the real client address; uvicorn trusts it from 127.0.0.1,
+		# which makes the per-IP AI rate limit (YARIS_AI_RATE_PER_HOUR) see real client IPs.
+		transport http {
+			# Upstream AI calls can take up to ~90 s (45 s timeout + one retry).
+			response_header_timeout 120s
+		}
+	}
+
+	# Small request bodies only (session summaries are well under 1 MB).
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/yaris-obd.access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+	}
+}
